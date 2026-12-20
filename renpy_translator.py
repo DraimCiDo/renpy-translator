@@ -76,6 +76,12 @@ init 999 python:
             name = os.path.splitext(os.path.basename(uni(filename)))[0] + ".rpy"
             return os.path.join(tl, name)
         seen = set()
+        say_type = getattr(renpy.ast, "TranslateSay", ())
+        empty_extend = getattr(renpy.translation.generation, "is_empty_extend", None)
+        try:                     # старый движок на незнакомую настройку бросает исключение
+            ignored = config.translate_ignore_who
+        except Exception:
+            ignored = []
         for filename in list(translator.file_translates):
             normal = uni(filename).replace("\\", "/")
             if "renpy/common" in normal or "/tl/" in normal:
@@ -83,15 +89,26 @@ init 999 python:
             for label, t in translator.file_translates[filename]:
                 if (t.identifier, language) in translator.language_translates or t.identifier in seen:
                     continue
+                alternate = getattr(t, "alternate", None)
+                if alternate and (alternate, language) in translator.language_translates:
+                    continue
+                if empty_extend and empty_extend(t):
+                    continue
+                if say_type and isinstance(t, say_type):
+                    if t.who and uni(t.who) in ignored:
+                        continue
+                    block = [t]
+                else:
+                    block = t.block
                 seen.add(t.identifier)
                 lines = [u"# %s:%d" % (uni(t.filename), t.linenumber),
                          u"translate %s %s:" % (language, t.identifier.replace(".", "_")), u""]
-                lines += [u"    # " + uni(n.get_code()) for n in t.block]
-                lines += [u"    " + uni(n.get_code()) for n in t.block]
+                lines += [u"    # " + uni(n.get_code()) for n in block]
+                lines += [u"    " + uni(n.get_code()) for n in block]
                 out.setdefault(target(filename), []).extend(lines + [u""])
 
         # строки: пункты меню и всё, что обёрнуто в _()
-        pattern = re.compile(renpy.translation.generation.STRING_RE)
+        pattern = re.compile(u"\\b__?\\s*\\(\\s*[uU]?(\"(?:\\\\.|[^\\\\\"])*\"|'(?:\\\\.|[^\\\\'])*')\\s*\\)")
         strings, visited = [], set()
         assigned = {}                    # переменная -> строки, что в неё кладут
         assignment = re.compile(u"^\\s*(\\w+_name)\\s*=\\s*(?:_\\()?[\"']([^\"'\\n]+)[\"']", re.M)
@@ -1321,13 +1338,16 @@ def run_job(s, key_store, models, cache, log, progress, cancelled, on_people=lam
         if sep and k.strip() and val.strip():
             glossary[k.strip()] = val.strip()
 
+    warning = ""
+    tl = root / "game" / "tl" / language
     try:
         generate_templates(root, language, s["sdk"].strip(), log)
     except Fatal as e:
-        if not any((root / "game" / "tl" / language).rglob("*.rpy")):
+        # продолжать есть смысл, только если реплики уже были собраны раньше
+        if not any(p.name not in (SETUP_NAME, "common.rpy") for p in tl.rglob("*.rpy")):
             raise
         log("! %s\nБеру уже имеющиеся шаблоны." % e)
-    tl = root / "game" / "tl" / language
+        warning = "⚠ Новые реплики игры собрать не удалось (подробности в журнале). "
     if not any(p.name != SETUP_NAME for p in tl.rglob("*.rpy")):
         raise Fatal("Движок не создал ни одного шаблона перевода.")
     install_font(root / "game", language, font, s["autolang"])
@@ -1367,9 +1387,9 @@ def run_job(s, key_store, models, cache, log, progress, cancelled, on_people=lam
         shrink=s["shrink"], log=log, cancelled=cancelled, names=names,
         people=people, redo=s["redo"], progress=progress)
     if failed:
-        return ("Переведено: %d. Без перевода осталось: %d (они в журнале). "
+        return warning + ("Переведено: %d. Без перевода осталось: %d (они в журнале). "
                 "Запусти ещё раз, чтобы повторить их." % (done, failed))
-    return "Готово! Переведено строк: %d" % done
+    return warning + "Готово! Переведено строк: %d" % done
 
 
 def main():
