@@ -1,0 +1,38 @@
+name: release
+# Тег вида v1.0.0 -> тесты, сборка .exe и публикация релиза.
+# Запуск вручную только собирает .exe (без релиза).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install PySide6-Essentials==6.12.1 pyinstaller
+      - run: python -m unittest -v test_translator
+      - run: pyinstaller --noconfirm --onefile --windowed --name RenPyTranslator --exclude-module tkinter renpy_translator.py
+      - name: Проверить, что .exe запускается
+        shell: pwsh
+        run: |
+          $p = Start-Process dist/RenPyTranslator.exe -ArgumentList "--selftest" -PassThru
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "exe завис" }
+          if ($p.ExitCode -ne 0) { throw "exe завершился с кодом $($p.ExitCode)" }
+          $hash = (Get-FileHash dist/RenPyTranslator.exe -Algorithm SHA256).Hash
+          "$hash  RenPyTranslator.exe" | Out-File dist/RenPyTranslator.exe.sha256 -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RenPyTranslator
+          path: dist/*
+      - name: Опубликовать релиз
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" dist/RenPyTranslator.exe dist/RenPyTranslator.exe.sha256 --title "${{ github.ref_name }}" --generate-notes
