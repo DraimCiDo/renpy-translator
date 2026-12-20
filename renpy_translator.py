@@ -47,6 +47,7 @@ ERROR_PAUSE = 1.0           # секунд на каждую ошибку под
 SETUP_NAME = "zz_translator_setup.rpy"
 DUMP_NAME = "zz_translator_dump"
 METRICS_NAME = "translator_metrics.json"
+FONTS_NAME = "translator_fonts.json"
 CHARACTERS_NAME = "translator_characters.json"
 
 # Временный скрипт, который выполняется внутри движка игры (Python 2 и 3).
@@ -109,6 +110,7 @@ init 999 python:
 
         # строки: пункты меню и всё, что обёрнуто в _()
         pattern = re.compile(u"\\b__?\\s*\\(\\s*[uU]?(\"(?:\\\\.|[^\\\\\"])*\"|'(?:\\\\.|[^\\\\'])*')\\s*\\)")
+        literal = re.compile(u"^\\s*[uU]?(\"(?:\\\\.|[^\\\\\"])*\"|'(?:\\\\.|[^\\\\'])*')\\s*$")
         strings, visited = [], set()
         assigned = {}                    # переменная -> строки, что в неё кладут
         assignment = re.compile(u"^\\s*(\\w+_name)\\s*=\\s*(?:_\\()?[\"']([^\"'\\n]+)[\"']", re.M)
@@ -148,6 +150,17 @@ init 999 python:
                     m = re.match(u"^\\s*(?:_\\()?[\"']([^\"']+)[\"']", uni(source or u""))
                     if m:
                         assigned.setdefault(uni(varname), []).append(m.group(1))
+                shown = getattr(getattr(o, "displayable", None), "__name__", "").lower()
+                if "text" in shown or "label" in shown:     # textbutton "..." без _()
+                    for expr in (getattr(o, "positional", None) or [])[:1]:
+                        m = literal.match(uni(expr))
+                        if m:
+                            try:
+                                text = eval(u"u" + m.group(1))
+                                if any(c.isalpha() for c in text):
+                                    add(text)
+                            except Exception:
+                                pass
                 if isinstance(o, renpy.ast.Menu):
                     for item in o.items:
                         if item[2] is not None:
@@ -158,17 +171,6 @@ init 999 python:
                     for name in ([slots] if isinstance(slots, base.str) else slots):
                         if name not in ("__dict__", "__weakref__"):
                             stack.append(getattr(o, name, None))
-        if strings:
-            lines = [u"translate %s strings:" % language, u""]
-            for s in strings:
-                q = renpy.translation.quote_unicode(s)
-                lines += [u'    old "%s"' % q, u'    new "%s"' % q, u""]
-            out[os.path.join(tl, "translator_strings.rpy")] = lines
-
-        for path, lines in out.items():
-            with io.open(path, "a", encoding="utf-8") as f:
-                f.write(u"\n" + u"\n".join(lines) + u"\n")
-
         people = {}
         for code, value in list(renpy.store.__dict__.items()):
             if isinstance(value, renpy.character.ADVCharacter):
@@ -182,10 +184,30 @@ init 999 python:
                         if found:
                             name = max(found, key=found.count)
                         people[uni(code)] = name
+                        if any(ord(c) > 0x2E7F for c in uni(value.name)):
+                            add(value.name)
                 except Exception:
                     pass
+        if strings:
+            lines = [u"translate %s strings:" % language, u""]
+            for s in strings:
+                q = renpy.translation.quote_unicode(s)
+                lines += [u'    old "%s"' % q, u'    new "%s"' % q, u""]
+            out[os.path.join(tl, "translator_strings.rpy")] = lines
+
+        for path, lines in out.items():
+            with io.open(path, "a", encoding="utf-8") as f:
+                f.write(u"\n" + u"\n".join(lines) + u"\n")
+
         with io.open(os.path.join(tl, "translator_characters.json"), "w", encoding="utf-8") as f:
             f.write(uni(json.dumps(people)))
+
+        # команда идёт раньше, чем движок применит язык: часть игр задаёт
+        # шрифт и размер именно там, без этого замеры окажутся чужими
+        try:
+            renpy.change_language(None, True)
+        except Exception:
+            pass
 
         h = config.screen_height
         metrics = {
@@ -195,6 +217,54 @@ init 999 python:
             "dialogue_ypos": getattr(gui, "dialogue_ypos", None) or int(h * 0.07),
             "old_substitutions": bool(config.old_substitutions),
         }
+        try:
+            own = style.say_dialogue.font
+            metrics["dialogue_font"] = uni(own)
+            from renpy.text.text import Text
+            # игра может задать кегль и интервал прямо в экране реплики:
+            # собираем этот экран без показа и читаем стиль самого текста
+            look = {}
+            try:
+                screens = renpy.display.screen
+                said = screens.ScreenDisplayable(screens.get_screen_variant("say"), "say",
+                                                 "screens", {}, {"who": None, "what": u"x"})
+                said.update()
+                real = said.widgets["what"].style
+                own = real.font
+                metrics["dialogue_font"] = uni(own)
+                if real.size:
+                    metrics["text_size"] = real.size
+                    look["size"] = real.size
+                look["line_spacing"] = real.line_spacing
+            except Exception:
+                pass
+            phrase = u"Съешь же ещё этих мягких французских булок, да выпей чаю. "
+            for key, extra in (("own", {}), ("builtin", {"font": "DejaVuSans.ttf"})):
+                def size_of(s):
+                    how = dict(look, **extra)
+                    return Text(s, style="say_dialogue", substitute=False, **how).size(100000, 100000)
+                one = size_of(phrase)
+                metrics["char_width_" + key] = one[0] / float(len(phrase))
+                metrics["line_height_" + key] = size_of(phrase + u"\n" + phrase)[1] - one[1]
+        except Exception:
+            pass
+        # копии шрифтов: программа проверит, в каких есть нужные буквы
+        folder = os.path.join(tl, "translator_fonts")
+        index = {}
+        for number, name in enumerate(f for f in renpy.list_files()
+                                      if f.lower().endswith((".ttf", ".otf", ".ttc"))):
+            try:
+                data = renpy.loader.load(name).read()
+                if not os.path.isdir(folder):
+                    os.makedirs(folder)
+                with io.open(os.path.join(folder, "%d.bin" % number), "wb") as f:
+                    f.write(data)
+                index["%d.bin" % number] = uni(name)
+            except Exception:
+                pass
+        if index:
+            with io.open(os.path.join(folder, "index.json"), "w", encoding="utf-8") as f:
+                f.write(uni(json.dumps(index)))
         with io.open(os.path.join(tl, "translator_metrics.json"), "w", encoding="utf-8") as f:
             f.write(uni(json.dumps(metrics)))
         return False
@@ -543,6 +613,18 @@ def textbox_metrics(game_dir, language="russian"):
             if m:
                 values[name] = int(m.group(1))
     size = max(8, values["text_size"])
+    try:
+        keep = with_short_names(json.loads(
+            (dumped.parent / FONTS_NAME).read_text(encoding="utf-8"))["keep"])
+    except (OSError, ValueError, KeyError):
+        keep = []
+    which = "own" if values.get("dialogue_font") in keep else "builtin"
+    char = values.get("char_width_" + which)
+    line = values.get("line_height_" + which)
+    if char and line:
+        free = values["textbox_height"] - values["dialogue_ypos"] - size * 1.2
+        rows = max(2, int((free + 0.3 * line) / line))
+        return size, int(values["dialogue_width"] / char * rows * 0.95)
     per_line = values["dialogue_width"] / (size * 0.58)
     # снизу в окне обычно лежит быстрое меню (около 1.2 строки)
     free = values["textbox_height"] - values["dialogue_ypos"] - size * 1.2
@@ -552,6 +634,26 @@ def textbox_metrics(game_dir, language="russian"):
 
 # пробел среди флагов не считаем: "100% sure" - это не код формата
 FORMAT_RE = re.compile(r"%%|%(?:\([^)]*\))?[-#0+]*\d*(?:\.\d+)?[diouxXeEfFgGcrs]|%")
+
+
+def split_pieces(masked):
+    """Куски текста между метками. Возвращает (все части, номера тех, что переводить)."""
+    parts = re.split(r"(⟦\d+⟧)", masked)
+    todo = [i for i, part in enumerate(parts)
+            if not part.startswith("⟦") and needs_translation(part)]
+    return parts, todo
+
+
+def join_pieces(parts, todo, replies):
+    parts = list(parts)
+    if len(replies) != len(todo) or not all(isinstance(r, str) and r.strip() for r in replies):
+        return None             # модель пропустила кусок - реплику не трогаем
+    for i, reply in zip(todo, replies):
+        old = parts[i]
+        lead = old[:len(old) - len(old.lstrip())]
+        trail = old[len(old.rstrip()):]
+        parts[i] = lead + re.sub(r"⟦\d+⟧", "", reply).strip() + trail
+    return "".join(parts)
 
 
 def has_lone_percent(text):
@@ -580,7 +682,7 @@ def fit_to_box(text, size, capacity):
     visible = len(PROTECT_RE.sub("", text))
     if visible <= capacity:
         return text
-    factor = max(0.6, math.sqrt(capacity / visible))
+    factor = max(0.6, (capacity / visible) ** 0.65)   # интервал строк не сжимается
     delta = max(1, round(size * (1 - factor)))
     # старый движок требует закрыть тег, но если у игры есть свои теги без пары
     # (например {if=...}), то {/size} после них уже ошибка - тогда не закрываем
@@ -622,17 +724,104 @@ def font_missing_chars(path, sample):
     return "".join(c for c in sample if ord(c) not in found)
 
 
+def with_short_names(fonts):
+    return fonts + [f[6:] for f in fonts if f.startswith("fonts/")]
+
+
+def glyph_width(data, char):
+    """Ширина буквы в долях кегля; None, если прочитать не удалось."""
+    try:
+        base = struct.unpack_from(">I", data, 12)[0] if data[:4] == b"ttcf" else 0
+        tables = {}
+        for i in range(struct.unpack_from(">H", data, base + 4)[0]):
+            tag, _, offset, _ = struct.unpack_from(">4sIII", data, base + 12 + i * 16)
+            tables[tag] = offset
+        cmap, code = tables[b"cmap"], ord(char)
+        for i in range(struct.unpack_from(">H", data, cmap + 2)[0]):
+            t = cmap + struct.unpack_from(">I", data, cmap + 8 + i * 8)[0]
+            if struct.unpack_from(">H", data, t)[0] != 4:
+                continue
+            seg = struct.unpack_from(">H", data, t + 6)[0] // 2
+            for k in range(seg):
+                end = struct.unpack_from(">H", data, t + 14 + 2 * k)[0]
+                start = struct.unpack_from(">H", data, t + 16 + 2 * seg + 2 * k)[0]
+                if not start <= code <= end:
+                    continue
+                delta = struct.unpack_from(">H", data, t + 16 + 4 * seg + 2 * k)[0]
+                where = t + 16 + 6 * seg + 2 * k
+                jump = struct.unpack_from(">H", data, where)[0]
+                glyph = (struct.unpack_from(">H", data, where + jump + 2 * (code - start))[0]
+                         if jump else code)
+                glyph = (glyph + delta) & 0xFFFF
+                units = struct.unpack_from(">H", data, tables[b"head"] + 18)[0]
+                count = struct.unpack_from(">H", data, tables[b"hhea"] + 34)[0]
+                advance = struct.unpack_from(">H", data, tables[b"hmtx"] + 4 * min(glyph, count - 1))[0]
+                return advance / units
+    except (KeyError, struct.error, ZeroDivisionError):
+        pass
+    return None
+
+
+def font_fits(path, sample, code=""):
+    """Есть ли в шрифте все буквы языка и не растянуты ли они как иероглифы."""
+    try:
+        if font_missing_chars(path, sample):
+            return False
+    except (OSError, ValueError, struct.error):
+        return False
+    if code in ("ru", "uk"):
+        data = Path(path).read_bytes()
+        widths = [glyph_width(data, c) for c in "аонр"]
+        if any(w and w > 0.85 for w in widths):
+            return False
+    return True
+
+
+def check_fonts(tl, language, log=print):
+    """Какие шрифты игры можно оставить. Копии, сделанные движком, удаляет."""
+    folder = Path(tl) / "translator_fonts"
+    try:
+        index = json.loads((folder / "index.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    code, sample = next(((c, smp) for c, folder_name, smp in LANGUAGES.values()
+                         if folder_name == language), ("", ""))
+    if not sample:
+        keep = []
+    else:
+        keep = sorted(name for blob, name in index.items() if font_fits(folder / blob, sample, code))
+    shutil.rmtree(folder, ignore_errors=True)
+    atomic_write(Path(tl) / FONTS_NAME, json.dumps({"keep": keep}, ensure_ascii=False))
+    log("Шрифтов игры: %d, из них с нужными буквами: %d" % (len(index), len(keep)))
+
+
 SETUP_TEMPLATE = '''# Файл создан переводчиком. Удали его, чтобы вернуть шрифты игры.
 {autolang}
 translate {language} python:
     _tr_font = {font}
+    _tr_keep = {keep}          # шрифты игры, в которых нужные буквы уже есть
+    # файлы из папки fonts/ игры зовут и без неё: подменяем оба написания
+    _tr_files = renpy.list_files()
+    _tr_files = [f for f in _tr_files + [f[6:] for f in _tr_files if f.startswith("fonts/")]
+                 if f.lower().endswith((".ttf", ".otf", ".ttc")) and f != _tr_font]
+    # новые движки умеют составные шрифты: буквы из нового, иероглифы из родного
+    _tr_groups = hasattr(config, "font_name_map") and "FontGroup" in globals()
     for _tr_name in ("text_font", "name_text_font", "interface_text_font",
                      "button_text_font", "choice_button_text_font", "system_font"):
         if hasattr(gui, _tr_name):
-            setattr(gui, _tr_name, _tr_font)
+            _tr_own = getattr(gui, _tr_name)
+            if _tr_own not in _tr_keep and not (_tr_groups and _tr_own in _tr_files):
+                setattr(gui, _tr_name, _tr_font)
     # шрифты, заданные прямо в стилях игры, тоже подменяются
-    for _tr_file in renpy.list_files():
-        if _tr_file.lower().endswith((".ttf", ".otf", ".ttc")) and _tr_file != _tr_font:
+    for _tr_file in _tr_files:
+        if _tr_file in _tr_keep:
+            continue
+        if _tr_groups and _tr_file in config.font_name_map:
+            continue        # уже подменён (язык включают повторно)
+        if _tr_groups:
+            config.font_name_map[_tr_file] = (FontGroup()
+                .add(_tr_font, 0x0000, 0x2E7F).add(_tr_file, None, None))
+        else:
             for _tr_bold in (False, True):
                 for _tr_italic in (False, True):
                     config.font_replacement_map[_tr_file, _tr_bold, _tr_italic] = (_tr_font, _tr_bold, _tr_italic)
@@ -650,8 +839,16 @@ def install_font(game_dir, language, font_path, autolang):
             shutil.copy2(font_path, target)
         font = "tl/%s/fonts/%s" % (language, target.name)
     line = 'define config.language = "%s"\n' % language if autolang else ""
+    keep = []
+    if not font_path:        # свой шрифт пользователя заменяет всё
+        try:
+            keep = with_short_names(json.loads(
+                (tl / FONTS_NAME).read_text(encoding="utf-8"))["keep"])
+        except (OSError, ValueError, KeyError):
+            pass
     atomic_write(tl / SETUP_NAME, SETUP_TEMPLATE.format(
-        autolang=line, language=language, font=json.dumps(font, ensure_ascii=False)))
+        autolang=line, language=language, font=json.dumps(font, ensure_ascii=False),
+        keep=json.dumps(keep, ensure_ascii=False)))
 
 
 # ---------------------------------------------------------------- движок игры
@@ -712,6 +909,7 @@ def generate_templates(root, language, sdk, log):
         run_engine(root, command[:-2] + ["translator_dump", language])
         if not metrics.exists():
             raise Fatal("Движок не выполнил сбор реплик (см. traceback.txt в папке игры).")
+        check_fonts(metrics.parent, language, log)
     finally:
         for suffix in (".rpy", ".rpyc", ".rpyo"):
             script.with_suffix(suffix).unlink(missing_ok=True)
@@ -1221,11 +1419,21 @@ def translate_project(root, language, translators, glossary, cache, cache_file,
                 continue
             pause = 0
             try:
-                texts = [masks[u][0] for u, _ in chunk]
-                if getattr(translator, "context", False):
-                    replies = translator(texts, chunk[0][1], [u[1] for u, _ in chunk])
+                by_pieces = chunk[0][1] >= attempts      # такие идут по одной
+                if by_pieces:
+                    parts, todo = split_pieces(masks[chunk[0][0]][0])
+                    texts = [parts[i].strip() for i in todo]
+                    whos = [chunk[0][0][1]] * len(texts)
                 else:
-                    replies = translator(texts, chunk[0][1])
+                    texts = [masks[u][0] for u, _ in chunk]
+                    whos = [u[1] for u, _ in chunk]
+                number = 1 if by_pieces else chunk[0][1]
+                if getattr(translator, "context", False):
+                    replies = translator(texts, number, whos)
+                else:
+                    replies = translator(texts, number)
+                if by_pieces:
+                    replies = [join_pieces(parts, todo, replies)]
                 errors = 0
                 with lock:
                     for (unit, attempt), reply in zip(chunk, replies):
@@ -1234,8 +1442,11 @@ def translate_project(root, language, translators, glossary, cache, cache_file,
                         if result is not None:
                             result = head + result + tail
                             ready[unit] = cache[key(unit)] = result
-                        elif attempt + 1 < attempts:
-                            queue.append((unit, attempt + 1))
+                        elif attempt + 1 < attempts or (
+                                attempt < attempts and split_pieces(masks[unit][0])[1]
+                                and "⟦" in masks[unit][0]):
+                            queue.append((unit, max(attempt + 1, attempts)
+                                          if attempt + 1 >= attempts else attempt + 1))
                         else:
                             failed.add(unit)
             except Busy as e:

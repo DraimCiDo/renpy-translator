@@ -85,11 +85,29 @@ class Tests(unittest.TestCase):
         self.assertEqual((root / "game" / "script.rpy").read_text(encoding="utf-8"), "label start:\n")
         self.assertEqual(rt.find_untranslated(out.splitlines(True), "russian"), [])
 
-    def test_lost_marker_is_never_written(self):
+    def test_lost_marker_falls_back_to_pieces(self):
+        # модель выбрасывает метки: текст переводится по кускам, разметка остаётся из оригинала
         root, (done, failed), out = project(Fake(lambda t: t.replace("⟦0⟧", "")))
-        self.assertEqual((done, failed), (2, 2))
-        self.assertIn('e @ happy "{color=#f00}Danger{/color} ahead, [name]!"', out)
-        self.assertNotIn("⟦", out)
+        self.assertEqual((done, failed), (4, 0))
+        line = next(l for l in out.splitlines() if l.startswith("    e @ happy"))
+        self.assertIn("{color=#f00}", line)
+        self.assertIn("{/color}", line)
+        self.assertIn("[name]", line)
+
+    def test_missing_piece_does_not_stop_the_translator(self):
+        parts, todo = rt.split_pieces("⟦0⟧Blood⟦1⟧. On his shirt")
+        self.assertIsNone(rt.join_pieces(parts, todo, ["Кровь", None]))
+        self.assertIsNone(rt.unmask(None, {}, "Blood"))
+        self.assertEqual(rt.join_pieces(parts, todo, ["Кровь", ". На рубашке"]),
+                         "⟦0⟧Кровь⟦1⟧. На рубашке")
+
+    def test_setup_keeps_fonts_that_have_the_letters(self):
+        game = Path(tempfile.mkdtemp()) / "game"
+        tl = game / "tl" / "russian"
+        tl.mkdir(parents=True)
+        (tl / rt.FONTS_NAME).write_text('{"keep": ["fonts/ok.ttf"]}', encoding="utf-8")
+        rt.install_font(game, "russian", "", True)
+        self.assertIn('_tr_keep = ["fonts/ok.ttf", "ok.ttf"]', (tl / rt.SETUP_NAME).read_text(encoding="utf-8"))
 
     def test_dead_translator_is_not_reported_as_success(self):
         def dead(texts, attempt):
