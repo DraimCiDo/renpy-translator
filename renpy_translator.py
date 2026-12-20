@@ -193,6 +193,7 @@ init 999 python:
             "dialogue_width": getattr(gui, "dialogue_width", None) or int(config.screen_width * 0.58),
             "textbox_height": getattr(gui, "textbox_height", None) or int(h * 0.26),
             "dialogue_ypos": getattr(gui, "dialogue_ypos", None) or int(h * 0.07),
+            "old_substitutions": bool(config.old_substitutions),
         }
         with io.open(os.path.join(tl, "translator_metrics.json"), "w", encoding="utf-8") as f:
             f.write(uni(json.dumps(metrics)))
@@ -379,6 +380,10 @@ def mask(text, glossary):
     return text, tokens
 
 
+def tags_of(text):
+    return re.findall(r"\{[^{}]*\}", text.replace("{{", ""))
+
+
 def tag_state(text):
     """Незакрытые теги или None, если закрывающий тег не на месте."""
     stack = []
@@ -406,6 +411,9 @@ def unmask(candidate, tokens, source):
     if re.search(r"[\[\]{}⟦⟧【】]", marker.sub("", candidate)):
         return None
     result = marker.sub(lambda m: tokens[int(m.group(1))], candidate)
+    # переставленные теги ломают разметку, в том числе собственные теги игры
+    if tags_of(result) != tags_of(source):
+        return None
     before = tag_state(source)
     if before is not None and tag_state(result) != before:
         return None
@@ -542,6 +550,31 @@ def textbox_metrics(game_dir, language="russian"):
     return size, int(per_line * rows)
 
 
+# пробел среди флагов не считаем: "100% sure" - это не код формата
+FORMAT_RE = re.compile(r"%%|%(?:\([^)]*\))?[-#0+]*\d*(?:\.\d+)?[diouxXeEfFgGcrs]|%")
+
+
+def has_lone_percent(text):
+    return "%" in FORMAT_RE.findall(text)
+
+
+def escape_percent(text, source):
+    """Движок пропускает реплики и варианты выбора через %-форматирование:
+    одиночный % из перевода роняет игру. Если он есть уже в оригинале,
+    значит эту строку не форматируют (надпись в меню) - не трогаем."""
+    if has_lone_percent(source):
+        return text
+    return FORMAT_RE.sub(lambda m: "%%" if m.group() == "%" else m.group(), text)
+
+
+def uses_percent_formatting(tl_dir):
+    try:
+        metrics = json.loads((Path(tl_dir) / METRICS_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    return metrics.get("old_substitutions", True)
+
+
 def fit_to_box(text, size, capacity):
     """Уменьшает шрифт только у реплик, которые не влезают в окно."""
     visible = len(PROTECT_RE.sub("", text))
@@ -549,7 +582,12 @@ def fit_to_box(text, size, capacity):
         return text
     factor = max(0.6, math.sqrt(capacity / visible))
     delta = max(1, round(size * (1 - factor)))
-    return "{size=-%d}%s{/size}" % (delta, text)
+    # старый движок требует закрыть тег, но если у игры есть свои теги без пары
+    # (например {if=...}), то {/size} после них уже ошибка - тогда не закрываем
+    names = {tag[1:-1].lstrip("/").split("=")[0] for tag in tags_of(text)}
+    safe = names <= PAIRED | {"w", "p", "nw", "fast", "done", "space", "vspace", "image"}
+    closer = "{/size}" if safe and tag_state(text) == [] else ""
+    return "{size=-%d}%s%s" % (delta, text, closer)
 
 
 # ---------------------------------------------------------------- шрифты
@@ -1230,6 +1268,7 @@ def translate_project(root, language, translators, glossary, cache, cache_file,
                 idle(pause)
 
     written = {}
+    percent = uses_percent_formatting(Path(root) / "game" / "tl" / language)
 
     def save():
         with lock:
@@ -1240,6 +1279,8 @@ def translate_project(root, language, translators, glossary, cache, cache_file,
             for (n, a, b, source, is_say), unit in pairs:
                 if unit in done_now:
                     text = done_now[unit]
+                    if percent:
+                        text = escape_percent(text, source)
                     if shrink and is_say:
                         text = fit_to_box(text, size, capacity)
                     out[n] = lines[n][:a] + escape(text) + lines[n][b:]

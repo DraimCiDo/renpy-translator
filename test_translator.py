@@ -293,5 +293,28 @@ class Tests(unittest.TestCase):
         self.assertEqual(rt.preferred("gemini", names), "gemini-3.5-flash-lite")
 
 
+    def test_shrinking_never_closes_over_game_tags(self):
+        line = "{if=x}" + "д" * 400
+        self.assertEqual(rt.fit_to_box(line, 33, 200)[-10:], line[-10:])
+        self.assertNotIn("{/size}", rt.fit_to_box(line, 33, 200))
+        self.assertTrue(rt.fit_to_box("{i}" + "д" * 400 + "{/i}{w}", 33, 200).endswith("{/size}"))
+
+    def test_game_tags_cannot_be_reordered(self):
+        src = "{if=a}one{/if}{else}two{/else}"
+        masked, tokens = rt.mask(src, {})
+        self.assertEqual(rt.unmask(masked, tokens, src), src)
+        self.assertIsNone(rt.unmask("⟦2⟧раз⟦1⟧⟦0⟧два⟦3⟧", tokens, src))
+
+
+    def test_lone_percent_is_doubled_only_where_the_engine_formats(self):
+        self.assertEqual(rt.escape_percent("скидка 50%.", "50 percent off."), "скидка 50%%.")
+        self.assertEqual(rt.escape_percent("100%% и %(name)s", "100%% and %(name)s"),
+                         "100%% и %(name)s")
+        self.assertEqual(rt.escape_percent("Громкость 100%", "Volume 100%"), "Громкость 100%")
+        self.assertEqual(rt.escape_percent("Слот %s: 100%", "Slot %s: full"), "Слот %s: 100%%")
+        # то, что получилось, старое форматирование должно переварить
+        self.assertEqual(rt.escape_percent("на 100% точно", "for sure") % {}, "на 100% точно")
+
+
 if __name__ == "__main__":
     unittest.main()
