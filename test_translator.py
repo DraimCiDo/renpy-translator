@@ -4,6 +4,7 @@ import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
+from unittest import mock
 
 import renpy_translator as rt
 
@@ -239,17 +240,83 @@ class Tests(unittest.TestCase):
             rt.http_json = real
 
 
-    def test_only_the_latest_backup_is_kept(self):
+    def test_first_and_latest_backups_are_kept(self):
         root = Path(tempfile.mkdtemp())
         tl = root / "tl"
         tl.mkdir()
+        (tl / "script.rpy").write_text("new", encoding="utf-8")
         for name in ("tl_backup_1", "tl_backup_russian_2", "tl_backup_german_3",
+                     "tl_backup_russian_4_redo",
                      "tl_backup_mine", "backup_4_567"):
             (root / name).mkdir()
         new = rt.make_backup(root, tl, "russian", lambda m: None)
         self.assertEqual(sorted(p.name for p in root.iterdir()),
-                         sorted(["tl", new.name, "tl_backup_german_3",
-                                 "tl_backup_mine", "backup_4_567"]))
+                         sorted(["tl", new.name, "tl_backup_1", "tl_backup_german_3",
+                                 "tl_backup_russian_4_redo", "tl_backup_mine", "backup_4_567"]))
+        # ничего не изменилось - новая копия не нужна
+        self.assertEqual(rt.make_backup(root, tl, "russian", lambda m: None), new)
+
+    def test_failed_backup_stops_before_changes(self):
+        root = Path(tempfile.mkdtemp())
+        (root / "tl").mkdir()
+        (root / "tl" / "a.rpy").write_text("x", encoding="utf-8")
+        with mock.patch.object(rt.shutil, "copytree", side_effect=OSError("диск полон")):
+            with self.assertRaises(rt.Fatal):
+                rt.make_backup(root, root / "tl", "russian", lambda m: None)
+        self.assertEqual([p.name for p in root.iterdir()], ["tl"])
+
+    def test_author_translation_survives_redo_and_later_runs(self):
+        root = Path(tempfile.mkdtemp())
+        script = root / "game" / "tl" / "russian" / "script.rpy"
+        script.parent.mkdir(parents=True)
+        original = TEMPLATE + '\ntranslate russian dots_1:\n\n    # e "..."\n    e "..."\n'
+        script.write_text(original, encoding="utf-8")
+
+        def engine(*args):              # движок дописывает файлы в tl
+            with open(script, "a", encoding="utf-8") as f:
+                f.write("# engine\n")
+
+        s = dict(language="Русский", folder=str(root), font="", service="google", boost=False,
+                 timeout=10, glossary="", sdk="", autolang=True, people="", shrink=True)
+        with mock.patch.object(rt, "generate_templates", engine), \
+                mock.patch.object(rt, "build_pool", lambda *a, **k: [Fake()]), \
+                mock.patch.object(rt, "data_dir", lambda: root):
+            for redo in (False, True, False, False):
+                rt.run_job(dict(s, redo=redo), {}, {}, {}, lambda m: None,
+                           lambda a, b: None, lambda: False)
+        self.assertNotIn("Уже готово", script.read_text(encoding="utf-8"))
+        copies = [(p / "script.rpy").read_text(encoding="utf-8")
+                  for p in root.glob("tl_backup_*")]
+        self.assertIn(original, copies)
+
+    def test_reply_without_marker_is_not_a_translation(self):
+        self.assertEqual(rt.parse_reply("I'm sorry, I can't help with that.", 1), [None])
+        self.assertEqual(rt.parse_reply("ID0 (Мама (злая), женщина): Привет", 1), ["Привет"])
+        self.assertEqual(rt.parse_reply("ID0: (шёпотом): Привет", 1), ["(шёпотом): Привет"])
+
+    def test_edge_spaces_are_kept(self):
+        self.assertEqual(rt.peel(" what? {w}"), (" ", "what?", " {w}"))
+        self.assertEqual(rt.peel("  "), ("  ", "", ""))
+        root = Path(tempfile.mkdtemp())
+        path = root / "game" / "tl" / "russian" / "a.rpy"
+        path.parent.mkdir(parents=True)
+        path.write_text('translate russian a_1:\n\n    # extend " what?"\n    extend " what?"\n',
+                        encoding="utf-8")
+        rt.translate_project(root, "russian", Fake(), {}, {}, root / "c.json", log=lambda m: None)
+        self.assertIn('    extend " РУ what?"', path.read_text(encoding="utf-8"))
+
+    def test_too_big_single_line_fails_instead_of_looping(self):
+        calls = []
+
+        class Big(Fake):
+            def __call__(self, texts, attempt):
+                calls.append(texts)
+                raise rt.TooBig()
+
+        start = rt.time.time()
+        _, result, _ = project(Big(), cancelled=lambda: rt.time.time() - start > 10)
+        self.assertEqual(result, (0, 4))
+        self.assertLess(len(calls), 25)
 
 
     def test_speaker_and_gender_reach_the_model(self):

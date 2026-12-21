@@ -4,6 +4,7 @@
 Оригинальные скрипты игры не изменяются: шаблоны переводов создаёт сам
 движок игры (команда translate), а программа только заполняет их.
 """
+import filecmp
 import hashlib
 import html
 import json
@@ -493,7 +494,8 @@ def unmask(candidate, tokens, source):
 def peel(text):
     """Отрезает теги, обрамляющие всю строку: (начало, середина, конец).
 
-    Модели их не видят и поэтому не могут потерять.
+    Модели их не видят и поэтому не могут потерять. Пробелы по краям тоже
+    уходят в начало и конец: без них склеятся реплики с extend.
     """
     head, tail = "", ""
     while True:
@@ -512,7 +514,9 @@ def peel(text):
             if text.endswith(closer) and tag_state(inner) is not None:
                 head, text, tail = head + first.group(0), inner, closer + tail
                 continue
-        return head, text, tail
+        core = text.strip()
+        start = text.index(core) if core else len(text)
+        return head + text[:start], core, text[start + len(core):] + tail
 
 
 def needs_translation(masked):
@@ -1107,11 +1111,11 @@ def parse_reply(reply, n):
     reply = re.sub(r"<think>.*?(</think>|$)", "", reply or "", flags=re.S | re.I)
     found = {}
     for line in reply.splitlines():
-        m = re.match(r"^\s*ID\s*(\d+)\s*(?:\([^)]*\))?\s*:\s*(.*?)\s*$", line)
+        # в имени говорящего могут быть свои скобки: "ID0 (Мама (злая)): ..."
+        m = re.match(r"^\s*ID\s*(\d+)\s*(?:\(.*?\))?\s*:\s*(.*?)\s*$", line)
         if m:
             found[int(m.group(1))] = m.group(2)
-    if n == 1 and not found:
-        found[0] = reply.strip()
+    # ответ без "ID0:" не берём даже для одной строки: это бывает отказ модели
     return [found.get(i) for i in range(n)]
 
 
@@ -1289,14 +1293,45 @@ def build_pool(chosen, boost, keys, models, lang_name, code, **options):
 
 # ---------------------------------------------------------------- перевод
 
-def make_backup(root, tl, language, log):
-    """Копия tl до перевода. Хранится только последняя."""
-    backup = Path(root) / ("tl_backup_%s_%d" % (language, time.time_ns()))
-    shutil.copytree(tl, backup)
-    # удаляем лишь свои прошлые копии этого языка, и только после новой
-    ours = re.compile(r"tl_backup_(%s_)?\d+" % re.escape(language))
-    for old in Path(root).iterdir():
-        if old != backup and old.is_dir() and ours.fullmatch(old.name):
+def same_tree(a, b):
+    """Одинаковы ли папки. Не смотрит на .rpyc: их движок пересоздаёт сам."""
+    def files(folder):
+        return {p.relative_to(folder) for p in Path(folder).rglob("*")
+                if p.is_file() and p.suffix not in (".rpyc", ".rpymc")}
+    names = files(a)
+    return names == files(b) and all(
+        filecmp.cmp(Path(a) / n, Path(b) / n, shallow=False) for n in names)
+
+
+def make_backup(root, tl, language, log, redo=False):
+    """Копия tl до любых изменений; None, если сохранять нечего.
+
+    Хранятся самая первая копия, последняя и все сделанные перед "перевести
+    всё заново" (с пометкой _redo): только в них может быть авторский перевод.
+    """
+    root, tl = Path(root), Path(tl)
+    if not tl.is_dir() or not any(p.is_file() for p in tl.rglob("*")):
+        return None
+    ours = re.compile(r"tl_backup_(?:%s_)?(\d+)(_redo)?" % re.escape(language))
+    copies = []                         # [(время, папка, вечная ли)]
+    for path in root.iterdir():
+        m = ours.fullmatch(path.name)
+        if m and path.is_dir():
+            copies.append((int(m.group(1)), path, bool(m.group(2))))
+    copies.sort()
+    for _, path, permanent in reversed(copies):
+        if (permanent or not redo) and same_tree(tl, path):
+            return path                 # с тех пор ничего не изменилось
+    backup = root / ("tl_backup_%s_%d%s" % (language, time.time_ns(), "_redo" if redo else ""))
+    partial = backup.with_name(backup.name + ".tmp")
+    try:
+        shutil.copytree(tl, partial)
+        partial.rename(backup)          # недописанная копия не сойдёт за настоящую
+    except OSError as e:
+        shutil.rmtree(partial, ignore_errors=True)
+        raise Fatal("Не удалось сохранить копию перевода, ничего не менял: %s" % e)
+    for _, old, permanent in copies[1:]:
+        if not permanent:
             try:
                 shutil.rmtree(old)
                 log("Удалил прошлую копию: %s" % old.name)
@@ -1331,7 +1366,6 @@ def translate_project(root, language, translators, glossary, cache, cache_file,
     if not files:
         return 0, 0
 
-    backup = make_backup(root, tl, language, log)
     size, capacity = textbox_metrics(game, language)
     salt = hashlib.md5(json.dumps(glossary, sort_keys=True).encode()).hexdigest()[:8]
 
@@ -1394,6 +1428,16 @@ def translate_project(root, language, translators, glossary, cache, cache_file,
             chars += length
         return chunk
 
+    def retry(unit, attempt):
+        """Ещё попытка, в конце - перевод по кускам; иначе строка не удалась."""
+        if attempt + 1 < attempts:
+            queue.append((unit, attempt + 1))
+        elif (attempt < attempts and "⟦" in masks[unit][0]
+              and split_pieces(masks[unit][0])[1]):
+            queue.append((unit, attempts))
+        else:
+            failed.add(unit)
+
     def give_back(chunk):
         queue.extendleft(reversed(chunk))
 
@@ -1442,13 +1486,8 @@ def translate_project(root, language, translators, glossary, cache, cache_file,
                         if result is not None:
                             result = head + result + tail
                             ready[unit] = cache[key(unit)] = result
-                        elif attempt + 1 < attempts or (
-                                attempt < attempts and split_pieces(masks[unit][0])[1]
-                                and "⟦" in masks[unit][0]):
-                            queue.append((unit, max(attempt + 1, attempts)
-                                          if attempt + 1 >= attempts else attempt + 1))
                         else:
-                            failed.add(unit)
+                            retry(unit, attempt)
             except Busy as e:
                 with lock:
                     give_back(chunk)
@@ -1456,8 +1495,11 @@ def translate_project(root, language, translators, glossary, cache, cache_file,
                 log("  ⏳ %s: лимит, пауза %d с" % (translator.title, e.delay + 1))
             except TooBig:
                 with lock:
-                    give_back(chunk)
-                    translator.max_lines = max(1, len(chunk) // 2)
+                    if len(chunk) == 1:      # делить нечего: считаем неудачной попыткой
+                        retry(*chunk[0])
+                    else:
+                        give_back(chunk)
+                        translator.max_lines = len(chunk) // 2
             except Cancelled:
                 with lock:
                     give_back(chunk)
@@ -1532,7 +1574,6 @@ def translate_project(root, language, translators, glossary, cache, cache_file,
             t.join(timeout=2)
         save()
         progress(resolved(), total)
-        log("Копия tl до перевода: %s" % backup.name)
 
     if cancelled():
         raise Cancelled()
@@ -1592,6 +1633,10 @@ def run_job(s, key_store, models, cache, log, progress, cancelled, on_people=lam
 
     warning = ""
     tl = root / "game" / "tl" / language
+    # до запуска движка: он и install_font уже меняют файлы в tl
+    backup = make_backup(root, tl, language, log, s["redo"])
+    if backup:
+        log("Копия tl до перевода: %s" % backup.name)
     try:
         generate_templates(root, language, s["sdk"].strip(), log)
     except Fatal as e:
