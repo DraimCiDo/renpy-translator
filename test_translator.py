@@ -312,6 +312,38 @@ class Tests(unittest.TestCase):
         self.assertEqual(len(logs), 1)
         self.assertNotIn("Служебный текст", logs[0])
 
+    def test_ollama_repeat_limit_isolates_bad_line(self):
+        tr = rt.make_translator("ollama", [], "Русский", "ru", "m", log=lambda _: None)
+        tr.workers = 1
+        calls = []
+
+        def fake(url, payload, **kw):
+            prompt = payload["messages"][0]["content"].split("\n\n")[-1]
+            calls.append((prompt, payload["options"]["temperature"]))
+            if "Start" in prompt:
+                body = b'{"error":{"message":"prediction aborted, token repeat limit reached"}}'
+                raise urllib.error.HTTPError(url, 500, "error", {}, io.BytesIO(body))
+            reply = "\n".join("%d: РУ %s" % (i, line.split(": ", 1)[1])
+                              for i, line in enumerate(prompt.splitlines()))
+            return {"message": {"content": reply}}
+
+        with mock.patch.object(rt, "http_json", side_effect=fake):
+            _, result, out = project(tr)
+        self.assertEqual(result, (3, 1))
+        self.assertIn('new "Start"', out)
+        self.assertEqual(tr.max_lines, rt.SERVICES["ollama"]["lines"])
+        self.assertEqual(len([s for s, _ in calls if s == "0: Start"]), 3)
+        self.assertLess(len(calls), 10)
+        self.assertTrue(any("Old Man" in s and "\n" not in s for s, _ in calls))
+
+    def test_ollama_other_server_errors_still_propagate(self):
+        tr = rt.make_translator("ollama", [], "Русский", "ru", "m")
+        error = urllib.error.HTTPError("u", 500, "error", {}, io.BytesIO(b"server failed"))
+        with mock.patch.object(rt, "http_json", side_effect=error) as http:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 500"):
+                tr(["One", "Two"], 0)
+            http.assert_called_once()
+
     def test_ollama_does_not_retry_with_defaults(self):
         error = urllib.error.HTTPError("u", 400, "bad", {}, io.BytesIO(b"unsupported think value"))
         with mock.patch.object(rt, "http_json", side_effect=error) as http:

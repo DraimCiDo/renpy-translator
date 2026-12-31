@@ -318,6 +318,10 @@ class Busy(Exception):
         self.delay = delay
 
 
+class TokenRepeatLimit(Exception):
+    """Ollama остановила зациклившуюся генерацию."""
+
+
 class TooBig(Exception):
     """Ответ не поместился: пачку надо уменьшить."""
 
@@ -1135,6 +1139,9 @@ class Remote:
                 result = call(key["key"])
             except urllib.error.HTTPError as e:
                 body = e.read().decode("utf-8", "replace")
+                if (self.service == "ollama" and e.code == 500
+                        and "token repeat limit reached" in body.lower()):
+                    raise TokenRepeatLimit("Ollama прервала генерацию из-за повторов.") from e
                 if "unusual traffic" in body:
                     raise Fatal("%s временно заблокировал ваш адрес за частые "
                                 "запросы. Обычно это проходит через несколько "
@@ -1270,6 +1277,24 @@ class Chat(Remote):
 class Ollama(Chat):
     service = "ollama"
     warned_thinking = False
+
+    def __call__(self, texts, attempt, who=None):
+        if self.cancelled():
+            raise Cancelled()
+        try:
+            return super().__call__(texts, attempt, who)
+        except TokenRepeatLimit:
+            if len(texts) <= 1:
+                # Очередь повторит только эту строку с другой температурой
+                # и ограничит число попыток. Оборванный ответ не сохраняем.
+                if not attempt:
+                    self.log("  ! Ollama зациклилась на реплике. Отложил её для повтора.")
+                return [None] * len(texts)
+            self.log("  ! Ollama зациклилась. Делю проблемную пачку из %d строк." % len(texts))
+            mid = len(texts) // 2
+            left = self(texts[:mid], attempt, who[:mid] if who else None)
+            right = self(texts[mid:], attempt, who[mid:] if who else None)
+            return left + right
 
     @staticmethod
     def prompt(texts, lang_name, who):
