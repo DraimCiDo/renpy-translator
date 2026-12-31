@@ -397,6 +397,9 @@ class Window(QMainWindow):
         self.shrink = Switch(cfg.get("shrink", True))
         card.row("Уменьшать шрифт у длинных реплик", self.shrink,
                  hint="Только у тех, что не влезают в окно диалога")
+        self.reuse_memory = Switch(cfg.get("reuse_memory", True))
+        card.row("Использовать переводы из других игр", self.reuse_memory,
+                 hint="Проверяет совпадения на компьютере без дополнительных запросов к модели")
         self.reuse_templates = Switch(False)
         card.row("Продолжить без запуска Ren'Py", self.reuse_templates,
                  hint="Только по готовым шаблонам. После обновления игры выключи этот режим")
@@ -570,6 +573,7 @@ class Window(QMainWindow):
             "folder": self.folder.text().strip(), "language": self.language.currentText(),
             "service": self.service, "boost": self.boost.isChecked(),
             "ollama_guess": self.ollama_guess.isChecked(),
+            "reuse_memory": self.reuse_memory.isChecked(),
             "reuse_templates": self.reuse_templates.isChecked(),
             "autolang": self.autolang.isChecked(), "shrink": self.shrink.isChecked(),
             "redo": self.redo.isChecked(), "font": self.font_path.text().strip(),

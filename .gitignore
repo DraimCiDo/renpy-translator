@@ -8,4 +8,6 @@ keys.json
 api_keys.txt
 config*.json
 cache*.json
+translation_cache.json
+translations.sqlite3*
 *.log

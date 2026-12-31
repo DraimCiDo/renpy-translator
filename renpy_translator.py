@@ -5,7 +5,6 @@
 движок игры (команда translate), а программа только заполняет их.
 """
 import filecmp
-import hashlib
 import html
 import json
 import math
@@ -23,7 +22,10 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections import deque
+from contextlib import nullcontext
 from pathlib import Path
+
+import translation_memory as tm
 
 # имя в списке: (код для переводчика, папка tl, буквы для проверки шрифта)
 LANGUAGES = {
@@ -393,20 +395,26 @@ def say_span(code):
 HEADER_RE = re.compile(r"^translate\s+(\w+)\s+(\w+)\s*:\s*$")
 
 
-def find_untranslated(lines, language, everything=False):
+def find_untranslated(lines, language, everything=False, neighbors=None):
     """[(номер строки, начало, конец, исходный текст, это реплика)].
 
     everything=True - вернуть и уже переведённое (для перевода заново).
     """
     jobs = []
+    originals = []
     mode = None
     comments, codes, old = [], [], None
+
+    def collect(n, a, b, src, cur, is_say):
+        if neighbors is not None:
+            originals.append((n, src, is_say))
+        if everything or cur == "" or cur == src:
+            jobs.append((n, a, b, unescape(src), is_say))
 
     def flush():
         if len(comments) == len(codes):
             for src, (n, a, b, cur) in zip(comments, codes):
-                if everything or cur == "" or cur == src:
-                    jobs.append((n, a, b, unescape(src), True))
+                collect(n, a, b, src, cur, True)
         comments.clear()
         codes.clear()
 
@@ -438,10 +446,18 @@ def find_untranslated(lines, language, everything=False):
             if body.startswith("old "):
                 old = line[a:b]
             elif old is not None:
-                if everything or line[a:b] in ("", old):
-                    jobs.append((n, a, b, unescape(old), False))
+                collect(n, a, b, old, line[a:b], False)
                 old = None
     flush()
+    if neighbors is not None:
+        # Смотрим на оригиналы по обе стороны, в том числе у уже переведённых строк.
+        for i in range(1, len(originals) - 1):
+            n, _, say = originals[i]
+            _, before, prev_say = originals[i - 1]
+            _, after, next_say = originals[i + 1]
+            if (prev_say == say == next_say and before != after
+                    and any(c.isalpha() for c in before) and any(c.isalpha() for c in after)):
+                neighbors[n] = (before, after)
     return sorted(jobs)
 
 
@@ -1471,7 +1487,8 @@ def make_backup(root, tl, language, log, redo=False):
 def translate_project(root, language, translators, glossary, cache, cache_file,
                       attempts=3, shrink=True, log=print,
                       progress=lambda a, b: None, cancelled=lambda: False,
-                      save_every=15, names=None, people=None, redo=False):
+                      save_every=15, names=None, people=None, redo=False,
+                      reuse_memory=True, legacy=None):
     """Заполняет game/tl/<language>. Возвращает (переведено, не удалось).
 
     translators - один переводчик или список: все они разбирают общую очередь.
@@ -1481,13 +1498,16 @@ def translate_project(root, language, translators, glossary, cache, cache_file,
     game = Path(root) / "game"
     tl = game / "tl" / language
     files = []
+    surroundings = {}
     for path in sorted(tl.rglob("*.rpy")):
         if path.name == SETUP_NAME:
             continue
         lines = path.read_text(encoding="utf-8-sig").splitlines(keepends=True)
-        jobs = find_untranslated(lines, language, redo)
+        neighbors = {}
+        jobs = find_untranslated(lines, language, redo, neighbors)
         if jobs:
             files.append((path, lines, jobs))
+            surroundings[path] = neighbors
     total = sum(len(j) for _, _, j in files)
     log("%s строк: %d, файлов: %d" % ("Перевожу заново" if redo else "Непереведённых",
                                      total, len(files)))
@@ -1495,60 +1515,76 @@ def translate_project(root, language, translators, glossary, cache, cache_file,
         return 0, 0
 
     size, capacity = textbox_metrics(game, language)
-    salt = hashlib.md5(json.dumps(glossary, sort_keys=True).encode()).hexdigest()[:8]
-
     contextual = any(getattr(t, "context", False) for t in translators)
     names, people = names or {}, people or {}
-
-    # единица перевода - (текст, кто говорит): "..." у разных людей переводится по-разному
-    def key(unit):
-        source, who = unit
-        if contextual:
-            return "|".join(("v2", language, salt, who, source))
-        return "|".join((language, salt, source))
-
-    # перевод из прошлых версий лежит в кэше с названием сервиса впереди
-    old_cache = {k.split("|", 2)[2]: v for k, v in cache.items()
-                 if k.startswith(("google|", "gemini|", "groq|", "ollama|",
-                                  "mistral|", "openrouter|", "mymemory|"))
-                 and k.count("|") >= 4}
+    legacy = legacy or {}
+    if reuse_memory and not redo and isinstance(cache, dict):
+        code = next((v[0] for v in LANGUAGES.values() if v[1] == language), language)
+        tm.legacy_entries(cache, language, code, legacy)
+    game_id = tm.digest(os.path.normcase(str(game.resolve())))
     ready, masks, count = {}, {}, {}
+    contexts, memory_keys, changes = {}, {}, {}
+    reused = 0
     failed = set()
     queue = deque()
     units = []                                   # по файлам: [(задание, единица)]
-    for _, lines, jobs in files:
+    for path, lines, jobs in files:
         units.append([])
+        menu = path.stem.lower() in ("screens", "common", "gui", "preferences", "menus")
         for job in jobs:
             n, a, b, source, is_say = job
             who = ""
-            if contextual and is_say:
-                who = describe_speaker(speaker_of(lines[n][:a]), names, people)
-            unit = (source, who)
+            role = "menu" if menu else "string"
+            if is_say:
+                speaker = speaker_of(lines[n][:a])
+                role = "extend" if speaker == "extend" else "say"
+                who = describe_speaker(speaker, names, people)
+            unit = (source, who, role)
             units[-1].append((job, unit))
             count[unit] = count.get(unit, 0) + 1
-            if count[unit] > 1:
+            context = surroundings[path].get(n)
+            if contexts.setdefault(unit, context) != context:
+                contexts[unit] = None  # в этой игре строка встречается в разных ситуациях
+    del surroundings
+    for unit in count:
+        source, who, role = unit
+        head, core, tail = peel(source)
+        masked, tokens = mask(core, glossary)
+        if needs_translation(masked):
+            local, shared = tm.keys(game_id, language, contextual, role, who,
+                                    core, masked, tokens, contexts[unit])
+            if not reuse_memory:
+                shared = None
+            memory_keys[unit] = local, shared
+            saved = None if redo else cache.get(local)
+            if not redo and not saved and shared:
+                candidate = cache.get(shared, legacy.get(shared))
+                if (legacy.get(shared, candidate) == candidate and tm.valid_plain(core, candidate)
+                        and unmask(candidate, [], core)):
+                    saved = candidate
+                    reused += count[unit]
+            result = unmask(saved, tokens, core) if isinstance(saved, str) else None
+            if result is not None:
+                ready[unit] = head + result + tail
                 continue
-            saved = None if redo else (cache.get(key(unit))
-                                       or (not contextual and old_cache.get(key(unit))))
-            if saved:
-                ready[unit] = saved
-                continue
-            head, core, tail = peel(source)
-            masked, tokens = mask(core, glossary)
-            if needs_translation(masked):
-                masks[unit] = (masked, tokens, (head, core, tail))
-                queue.append((unit, 0))
-            elif glossary and tokens:
-                # Весь текст уже переведён по словарю. Разметку берём только из игры.
-                protected = PROTECT_RE.findall(core)
-                if len(tokens) == len(protected):
-                    continue    # только метки игры, словарь ничего не заменил
-                result = unmask(masked, tokens, core)
-                if (result is None or PROTECT_RE.findall(result) != protected
-                        or re.search(r"[\[{⟦⟧\r]", PROTECT_RE.sub("", result))):
-                    failed.add(unit)
-                elif result != core:
-                    ready[unit] = cache[key(unit)] = head + result + tail
+            masks[unit] = (masked, tokens, (head, core, tail))
+            queue.append((unit, 0))
+        elif glossary and tokens:
+            # Весь текст уже переведён по словарю. Разметку берём только из игры.
+            protected = PROTECT_RE.findall(core)
+            if len(tokens) == len(protected):
+                continue    # только метки игры, словарь ничего не заменил
+            result = unmask(masked, tokens, core)
+            if (result is None or PROTECT_RE.findall(result) != protected
+                    or re.search(r"[\[{⟦⟧\r]", PROTECT_RE.sub("", result))):
+                failed.add(unit)
+            elif result != core:
+                ready[unit] = head + result + tail
+    del contexts
+    if isinstance(cache, tm.TranslationMemory):
+        cache.finish_lookup()
+    if reuse_memory and not redo:
+        log("Из общей памяти переводов без запроса к модели: %d" % reused)
     # Строки из знаков препинания и служебных меток не входят в прогноз времени.
     skipped = sum(n for u, n in count.items()
                   if u not in ready and u not in masks and u not in failed)
@@ -1630,8 +1666,11 @@ def translate_project(root, language, translators, glossary, cache, cache_file,
                         head, core, tail = masks[unit][2]
                         result = unmask(reply, masks[unit][1], core)
                         if result is not None:
-                            result = head + result + tail
-                            ready[unit] = cache[key(unit)] = result
+                            ready[unit] = head + result + tail
+                            local, shared = memory_keys[unit]
+                            changes[local] = reply
+                            if shared and tm.valid_plain(core, result):
+                                tm.record(changes, shared, result)
                         else:
                             retry(unit, attempt)
             except Busy as e:
@@ -1672,7 +1711,8 @@ def translate_project(root, language, translators, glossary, cache, cache_file,
     def save():
         with lock:
             done_now = dict(ready)
-            snapshot = dict(cache)
+            snapshot = changes.copy()
+            changes.clear()
         for (path, lines, _), pairs in zip(files, units):
             out, amount = list(lines), 0
             for (n, a, b, source, is_say), unit in pairs:
@@ -1687,7 +1727,12 @@ def translate_project(root, language, translators, glossary, cache, cache_file,
             if amount != written.get(path, 0):
                 atomic_write(path, "".join(out))
                 written[path] = amount
-        atomic_write(cache_file, json.dumps(snapshot, ensure_ascii=False))
+        if isinstance(cache, tm.TranslationMemory):
+            cache.save(snapshot)
+        else:
+            for key, value in snapshot.items():
+                tm.record(cache, key, value)
+            atomic_write(cache_file, json.dumps(cache, ensure_ascii=False))
 
     def resolved():
         with lock:
@@ -1726,7 +1771,7 @@ def translate_project(root, language, translators, glossary, cache, cache_file,
     if queue:
         raise Fatal("Все сервисы остановились: %s Переведённое сохранено, запусти "
                     "позже ещё раз." % " ".join(dead.values()))
-    for source, _ in failed:
+    for source, _, _ in failed:
         log("  ! оставил без перевода: %s" % source[:80])
     return resolved(), sum(count[s] for s in failed)
 
@@ -1833,13 +1878,20 @@ def run_job(s, key_store, models, cache, log, progress, cancelled, on_people=lam
         if translated and "[" not in name and name != NARRATOR:
             glossary.setdefault(name, translated)
 
-    # Не держим кэш всех игр в памяти одновременно с движком Ren'Py.
-    if cache is None:
-        cache = load_json("cache_v2.json")
-    done, failed = translate_project(
-        root, language, pool, glossary, cache, data_dir() / "cache_v2.json",
-        shrink=s["shrink"], log=log, cancelled=cancelled, names=names,
-        people=people, redo=s["redo"], progress=progress)
+    # Старые файлы только читаем, новые записи храним отдельно.
+    reuse_memory = s.get("reuse_memory", True)
+    legacy = {}
+    if reuse_memory and not s["redo"]:
+        for filename in ("cache_v2.json", "translation_cache.json"):
+            tm.legacy_entries(load_json(filename), language, code, legacy)
+    store = (tm.TranslationMemory(data_dir() / "translations.sqlite3", log)
+             if cache is None else nullcontext(cache))
+    with store as memory:
+        done, failed = translate_project(
+            root, language, pool, glossary, memory, data_dir() / "cache_v3.json",
+            shrink=s["shrink"], log=log, cancelled=cancelled, names=names,
+            people=people, redo=s["redo"], progress=progress,
+            reuse_memory=reuse_memory, legacy=legacy)
     if failed:
         return warning + ("Переведено: %d. Без перевода осталось: %d (они в журнале). "
                 "Запусти ещё раз, чтобы повторить их." % (done, failed))

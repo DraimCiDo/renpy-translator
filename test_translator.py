@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import io
+import json
 import tempfile
 import unittest
 import urllib.error
@@ -612,6 +613,153 @@ class Tests(unittest.TestCase):
         self.assertEqual(rt.escape_percent("Слот %s: 100%", "Slot %s: full"), "Слот %s: 100%%")
         # то, что получилось, старое форматирование должно переварить
         self.assertEqual(rt.escape_percent("на 100% точно", "for sure") % {}, "на 100% точно")
+
+
+class TranslationMemoryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+
+    def template(self, game, text, filename="screens.rpy"):
+        path = self.folder / game / "game/tl/russian" / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def menu(self, game, *items):
+        return self.template(game, "translate russian strings:\n" + "".join(
+            '    old "%s"\n    new ""\n' % item for item in items))
+
+    def job(self, script, reply=None, **options):
+        settings = dict(language="Русский", folder=str(script.parents[3]), font="",
+                        service="ollama", boost=False, timeout=60, glossary="", sdk="",
+                        autolang=True, shrink=False, people="", reuse_templates=True, redo=False)
+        settings.update(options)
+        data = {"message": {"content": reply or "0: Лишний запрос"}}
+        with mock.patch.object(rt, "data_dir", return_value=self.folder), \
+                mock.patch.object(rt, "generate_templates") as engine, \
+                mock.patch.object(rt, "http_json", return_value=data) as http:
+            rt.run_job(settings, {}, {"ollama": "test"}, None, lambda _: None,
+                       lambda a, b: None, lambda: False)
+        engine.assert_not_called()
+        if reply is None:
+            http.assert_not_called()
+        else:
+            http.assert_called_once()
+        return script.read_text(encoding="utf-8")
+
+    def test_sqlite_reopens_and_reuses_plain_text_with_current_wrapping(self):
+        self.job(self.menu("a", "{i}Save{/i}"), "0: Сохранить", glossary="Ann = Энн")
+        self.assertTrue((self.folder / "translations.sqlite3").is_file())
+        out = self.job(self.menu("b", " {b}Save{/b}{w} "), glossary="Peter = Пётр")
+        self.assertIn('new " {b}Сохранить{/b}{w} "', out)
+        override = self.job(self.menu("c", "Save"), glossary="Save = Записать")
+        self.assertIn('new "Записать"', override)
+
+    def test_local_memory_restores_variables_and_tracks_active_glossary(self):
+        source = "Hello, Alice and [player]!"
+        reply = "0: Привет, ⟦1⟧ и ⟦0⟧!"
+        self.job(self.menu("a", source), reply, glossary="Alice = Элис")
+        out = self.job(self.menu("a", source), glossary="Bob = Боб\nAlice = Элис")
+        self.assertIn('new "Привет, Элис и [player]!"', out)
+        out = self.job(self.menu("a", source), reply, glossary="Alice = Алиса")
+        self.assertIn('new "Привет, Алиса и [player]!"', out)
+
+    def test_menu_word_does_not_replace_dialogue_or_part_of_a_sentence(self):
+        self.job(self.menu("a", "Save"), "0: Сохранить")
+        script = self.menu("b", "Save", "Save me!")
+        with script.open("a", encoding="utf-8") as f:
+            f.write('translate russian s_1:\n    # e "Save"\n    e "Save"\n')
+        out = self.job(script, "0: Спаси меня!\n1: Спаси")
+        self.assertIn('new "Сохранить"', out)
+        self.assertIn('new "Спаси меня!"', out)
+        self.assertIn('    e "Спаси"', out)
+
+    def test_disabled_sharing_and_redo_bypass_previous_translations(self):
+        first = self.menu("a", "Load")
+        self.job(first, "0: Загрузить")
+        self.job(self.menu("b", "Load"), "0: Открыть", reuse_memory=False)
+        self.assertIn('new "Загрузить"', self.job(self.menu("c", "Load")))
+        self.assertIn('new "Загрузить игру"', self.job(first, "0: Загрузить игру", redo=True))
+        # После двух разных вариантов в общей памяти строка требует нового перевода.
+        self.job(self.menu("d", "Load"), "0: Загрузка")
+        self.assertIn('new "Загрузить игру"', self.job(self.menu("a", "Load")))
+
+    def dialogue(self, game, reply=None, before="Which way?", after="All right.",
+                 gender="ж", word="Right", redo=False):
+        # Соседи уже переведены. Сравнивать надо их исходные реплики.
+        path = self.template(game, (
+            'translate russian a_1:\n    # e "%s"\n    e "До"\n'
+            'translate russian a_2:\n    # e "%s"\n    e "%s"\n'
+            'translate russian a_3:\n    # e "%s"\n    e "После"\n'
+        ) % (before, word, word, after), "dialogue.rpy")
+        model = mock.Mock(context=True, workers=1, max_lines=10, max_chars=500)
+        model.return_value = ["До", reply, "После"] if redo else [reply or "Лишний запрос"]
+        with rt.tm.TranslationMemory(self.folder / "translations.sqlite3", self.fail) as memory:
+            result = rt.translate_project(self.folder / game, "russian", model, {}, memory,
+                                          self.folder / "unused.json", people={"e": (gender, "")},
+                                          log=lambda _: None, redo=redo)
+        self.assertEqual(result, (3 if redo else 1, 0))
+        if reply is None:
+            model.assert_not_called()
+        else:
+            model.assert_called_once()
+        return path.read_text(encoding="utf-8")
+
+    def test_right_requires_both_original_neighbors(self):
+        self.dialogue("a", "Направо")
+        self.assertIn('    e "Направо"', self.dialogue("b"))
+        self.dialogue("c", "Верно", before="Is that so?")
+        self.dialogue("d", "Правый", after="Left or right?")
+        alone = self.template("e", 'translate russian s_1:\n    # e "Right"\n    e "Right"\n')
+        self.job(alone, "0: Верно", people="e = ж")
+
+    def test_context_change_in_same_game_skips_previous_answer(self):
+        self.dialogue("a", "Направо")
+        out = self.dialogue("a", "Верно", before="Is that so?")
+        self.assertIn('    e "Верно"', out)
+
+    def test_reuse_short_reply_preserves_punctuation_and_checks_language(self):
+        old = {"ollama|ru|test|Thank you!": "Спасибо!", "ollama|en|test|Yes.": "Yes."}
+        (self.folder / "translation_cache.json").write_text(json.dumps(old), encoding="utf-8")
+        script = self.template("test", 'translate russian a_1:\n    # e "Thank you!"\n'
+                               '    e "Thank you!"\ntranslate russian a_2:\n'
+                               '    # e "Thank you?"\n    e "Thank you?"\n'
+                               'translate russian a_3:\n    # e "Yes."\n    e "Yes."\n')
+        out = self.job(script, "0: Спасибо?\n1: Да.")
+        self.assertIn('    e "Спасибо!"', out)
+        self.assertIn('    e "Спасибо?"', out)
+
+    def test_unavailable_database_does_not_break_translation(self):
+        (self.folder / "translations.sqlite3").write_bytes(b"not a database")
+        self.assertIn('new "Назад"', self.job(self.menu("a", "Back"), "0: Назад"))
+
+    def test_context_transfer_checks_gender_and_rejects_conflicting_variants(self):
+        self.dialogue("a", "Я пришла.", word="I arrived.")
+        self.dialogue("b", "Я пришёл.", word="I arrived.", gender="м")
+        self.assertIn('    e "Я пришла."', self.dialogue("c", word="I arrived."))
+        self.dialogue("c", "Я приехала.", word="I arrived.", redo=True)
+        self.dialogue("d", "Я прибыла.", word="I arrived.")
+
+    def test_both_legacy_files_are_read_only_and_conflicts_are_skipped(self):
+        files = {
+            "cache_v2.json": {"v2|russian|aaaa1111||Save": "Сохранить",
+                              "v2|russian|aaaa1111||Quit": "Выйти"},
+            "translation_cache.json": {"ollama|ru|test|Load": "Загрузить",
+                                       "ollama|ru|test|Quit": "Закрыть",
+                                       "ollama|ru|test|Back": "Назад [player]"},
+        }
+        sources = {self.folder / name: json.dumps(data).encode() for name, data in files.items()}
+        for path, data in sources.items():
+            path.write_bytes(data)
+        out = self.job(self.menu("a", "Save", "Load", "Quit", "Back"),
+                       "0: Выход\n1: Назад")
+        for expected in ("Сохранить", "Загрузить", "Выход", "Назад"):
+            self.assertIn('new "%s"' % expected, out)
+        self.job(self.menu("b", "Quit"), "0: Выход")
+        for path, data in sources.items():
+            self.assertEqual(path.read_bytes(), data)
 
 
 if __name__ == "__main__":
