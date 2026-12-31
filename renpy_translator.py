@@ -21,6 +21,7 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections import deque
 from pathlib import Path
 
@@ -51,6 +52,22 @@ METRICS_NAME = "translator_metrics.json"
 FONTS_NAME = "translator_fonts.json"
 CHARACTERS_NAME = "translator_characters.json"
 
+# В Ren'Py 8.6 кэш заполняется ещё до init. Только при повторе после
+# MemoryError отключаем его пополнение в дочернем процессе. Сама компиляция
+# и проверка скриптов продолжаются, дисковый кэш остаётся на месте.
+LOW_MEMORY_SCRIPT = r'''
+python early hide:
+    cache = getattr(renpy.python, "compile_cache", None)
+    if (getattr(renpy.game.args, "command", "") in ("translate", "translator_dump")
+            and all(hasattr(cache, attr) for attr in ("new_compile_cache", "old_bytecode_cache",
+                                                       "new_bytecode_cache", "put", "save"))):
+        cache.old_bytecode_cache.clear()
+        cache.new_compile_cache.clear()
+        cache.new_bytecode_cache.clear()
+        cache.put = lambda *args, **kwargs: None
+        cache.save = lambda: None
+'''
+
 # Временный скрипт, который выполняется внутри движка игры (Python 2 и 3).
 # Команда translate пропускает скрипты, лежащие только в .rpyc/.rpa,
 # а в памяти движка они есть - берём реплики и строки оттуда.
@@ -73,21 +90,25 @@ init 999 python:
         text_type = type(u"")
         def uni(s):
             return s if isinstance(s, text_type) else s.decode("utf-8", "replace")
-        out = {}
+        def append_lines(path, lines):
+            with io.open(path, "a", encoding="utf-8") as f:
+                f.write(u"\n" + u"\n".join(lines) + u"\n")
+
         def target(filename):
             name = os.path.splitext(os.path.basename(uni(filename)))[0] + ".rpy"
             return os.path.join(tl, name)
-        seen = set()
+        seen = base.set()
         say_type = getattr(renpy.ast, "TranslateSay", ())
         empty_extend = getattr(renpy.translation.generation, "is_empty_extend", None)
         try:                     # старый движок на незнакомую настройку бросает исключение
             ignored = config.translate_ignore_who
         except Exception:
             ignored = []
-        for filename in list(translator.file_translates):
+        for filename in base.list(translator.file_translates):
             normal = uni(filename).replace("\\", "/")
             if "renpy/common" in normal or "/tl/" in normal:
                 continue
+            output = base.list()
             for label, t in translator.file_translates[filename]:
                 if (t.identifier, language) in translator.language_translates or t.identifier in seen:
                     continue
@@ -107,21 +128,25 @@ init 999 python:
                          u"translate %s %s:" % (language, t.identifier.replace(".", "_")), u""]
                 lines += [u"    # " + uni(n.get_code()) for n in block]
                 lines += [u"    " + uni(n.get_code()) for n in block]
-                out.setdefault(target(filename), []).extend(lines + [u""])
+                output.extend(lines + [u""])
+            if output:
+                append_lines(target(filename), output)
+            del output
+        del seen
 
         # строки: пункты меню и всё, что обёрнуто в _()
         pattern = re.compile(u"\\b__?\\s*\\(\\s*[uU]?(\"(?:\\\\.|[^\\\\\"])*\"|'(?:\\\\.|[^\\\\'])*')\\s*\\)")
         literal = re.compile(u"^\\s*[uU]?(\"(?:\\\\.|[^\\\\\"])*\"|'(?:\\\\.|[^\\\\'])*')\\s*$")
-        strings, visited = [], set()
+        strings, visited = base.list(), base.set()
         assigned = {}                    # переменная -> строки, что в неё кладут
         assignment = re.compile(u"^\\s*(\\w+_name)\\s*=\\s*(?:_\\()?[\"']([^\"'\\n]+)[\"']", re.M)
-        known = set(translator.strings[language].translations)
+        known = base.set(translator.strings[language].translations)
         def add(s):
             s = uni(s)
             if s and s not in known:
                 known.add(s)
                 strings.append(s)
-        stack = list(renpy.game.script.namemap.values())
+        stack = base.list(renpy.game.script.namemap.values())
         while stack:
             o = stack.pop()
             if id(o) in visited:
@@ -172,6 +197,7 @@ init 999 python:
                     for name in ([slots] if isinstance(slots, base.str) else slots):
                         if name not in ("__dict__", "__weakref__"):
                             stack.append(getattr(o, name, None))
+        del visited
         people = {}
         for code, value in list(renpy.store.__dict__.items()):
             if isinstance(value, renpy.character.ADVCharacter):
@@ -194,11 +220,7 @@ init 999 python:
             for s in strings:
                 q = renpy.translation.quote_unicode(s)
                 lines += [u'    old "%s"' % q, u'    new "%s"' % q, u""]
-            out[os.path.join(tl, "translator_strings.rpy")] = lines
-
-        for path, lines in out.items():
-            with io.open(path, "a", encoding="utf-8") as f:
-                f.write(u"\n" + u"\n".join(lines) + u"\n")
+            append_lines(os.path.join(tl, "translator_strings.rpy"), lines)
 
         with io.open(os.path.join(tl, "translator_characters.json"), "w", encoding="utf-8") as f:
             f.write(uni(json.dumps(people)))
@@ -276,6 +298,10 @@ init 999 python:
 
 class Fatal(Exception):
     """Ошибка, после которой продолжать бессмысленно."""
+
+
+class EngineMemoryError(Fatal):
+    """Движок исчерпал память при загрузке, до выполнения команды."""
 
 
 class Cancelled(Exception):
@@ -443,6 +469,8 @@ def mask(text, glossary):
 
     text = PROTECT_RE.sub(lambda m: put(m.group(0)), text)
     for src in sorted(glossary, key=len, reverse=True):
+        if src not in text:
+            continue
         parts = re.split(r"(⟦\d+⟧)", text)
         pattern = r"(?<!\w)%s(?!\w)" % re.escape(src)
         for k in range(0, len(parts), 2):
@@ -499,12 +527,18 @@ def peel(text):
     """
     head, tail = "", ""
     while True:
+        # Пробелы могут быть и снаружи тегов, и между вложенными тегами.
+        core = text.strip()
+        start = text.index(core) if core else len(text)
+        head += text[:start]
+        tail = text[start + len(core):] + tail
+        text = core
         first = re.match(r"\{(?!\{)(/?)(\w+)[^{}]*\}", text)
         if first and first.group(2) in ("w", "p", "nw", "fast", "cps"):
             if first.group(2) != "cps":
                 head, text = head + first.group(0), text[first.end():]
                 continue
-        pause = re.search(r"\{(?:w|p|nw|fast)(?:=[^{}]*)?\}$", text)
+        pause = re.search(r"(?<!\{)\{(?:w|p|nw|fast)(?:=[^{}]*)?\}$", text)
         if pause:
             text, tail = text[:pause.start()], pause.group(0) + tail
             continue
@@ -514,9 +548,7 @@ def peel(text):
             if text.endswith(closer) and tag_state(inner) is not None:
                 head, text, tail = head + first.group(0), inner, closer + tail
                 continue
-        core = text.strip()
-        start = text.index(core) if core else len(text)
-        return head + text[:start], core, text[start + len(core):] + tail
+        return head, text, tail
 
 
 def needs_translation(masked):
@@ -562,6 +594,17 @@ def describe_speaker(code, names, people):
     return label + (", " + GENDERS[gender] if gender in GENDERS else "")
 
 
+def has_game_templates(tl, language):
+    """Одних шрифтов, настроек и стандартных строк Ren'Py для продолжения мало."""
+    for path in tl.rglob("*.rpy"):
+        if path.name in (SETUP_NAME, "common.rpy"):
+            continue
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+        if find_untranslated(lines, language, everything=True):
+            return True
+    return False
+
+
 def template_speakers(tl, language):
     """{код персонажа: примеры его реплик} по всем шаблонам."""
     found = {}
@@ -585,15 +628,17 @@ def guess_genders(translator, names, speakers, known):
             unknown[label] = (name, samples)
     if not unknown:
         return {}
-    listing = "\n".join("%s: %s" % (label, " | ".join(v[1][:4]))
-                        for label, v in list(unknown.items())[:30])
+    examples = []
+    for label, (_, samples) in list(unknown.items())[:30]:
+        phrases = (PROTECT_RE.sub(" ", sample)[:200] for sample in samples[:4])
+        examples.append("%s: %s" % (label, " | ".join(phrases)))
+    listing = "\n".join(examples)
     reply = translator.ask(
         "Это персонажи визуальной новеллы и примеры их реплик. 'рассказчик' - мысли "
         "главного героя. Определи пол каждого. Ответь только строками вида "
         "имя = м, имя = ж или имя = ?\n\n" + listing, 600)
     result = {}
-    for label, (gender, _) in parse_characters(re.sub(r"<think>.*?</think>", "",
-                                                      reply, flags=re.S)).items():
+    for label, (gender, _) in parse_characters(without_thinking(reply)).items():
         if label in unknown:
             result[unknown[label][0]] = gender if gender in GENDERS else "?"
     return result
@@ -650,13 +695,16 @@ def split_pieces(masked):
 
 def join_pieces(parts, todo, replies):
     parts = list(parts)
-    if len(replies) != len(todo) or not all(isinstance(r, str) and r.strip() for r in replies):
-        return None             # модель пропустила кусок - реплику не трогаем
+    if len(replies) != len(todo):
+        return None
     for i, reply in zip(todo, replies):
+        piece = re.sub(r"⟦\d+⟧", "", reply).strip() if isinstance(reply, str) else ""
+        if not piece:
+            return None         # модель пропустила кусок или вернула одни метки
         old = parts[i]
         lead = old[:len(old) - len(old.lstrip())]
         trail = old[len(old.rstrip()):]
-        parts[i] = lead + re.sub(r"⟦\d+⟧", "", reply).strip() + trail
+        parts[i] = lead + piece + trail
     return "".join(parts)
 
 
@@ -897,26 +945,55 @@ def run_engine(root, command):
         raise Fatal("Не удалось запустить движок: %s" % e)
     if r.returncode != 0:
         output = (r.stdout + r.stderr).decode("utf-8", "replace").strip()
+        if "MemoryError" in output and ("While loading the script" in output
+                                        or "in load_script" in output):
+            raise EngineMemoryError(
+                "Ren'Py не хватило оперативной или виртуальной памяти при загрузке "
+                "сценария (MemoryError). Закрой лишние программы, выгрузи модель "
+                "из памяти и проверь файл подкачки Windows. Если шаблоны уже "
+                "собраны, включи «Продолжить без запуска Ren'Py» в настройках.")
         raise Fatal("Движок завершился с ошибкой:\n" + output[-1500:])
 
 
 def generate_templates(root, language, sdk, log):
     command = engine_command(root, language, sdk)
-    metrics = Path(root) / "game" / "tl" / language / METRICS_NAME
-    script = Path(root) / "game" / (DUMP_NAME + ".rpy")
+    game = Path(root) / "game"
+    metrics = game / "tl" / language / METRICS_NAME
+    # Старые замеры пригодятся при продолжении по готовым шаблонам.
+    token = uuid.uuid4().hex
+    pending = metrics.with_name("translator_metrics_%s.tmp" % token)
+    scripts = []
+
+    def install(name, source):
+        path = game / ("%s_%s.rpy" % (name, token))
+        with path.open("x", encoding="utf-8") as f:
+            scripts.append(path)
+            f.write(source)
+
     log("Движок игры создаёт шаблоны перевода...")
     try:
-        script.write_text(DUMP_SCRIPT, encoding="utf-8")
-        run_engine(root, command)
-        if metrics.exists():
-            metrics.unlink()
-        run_engine(root, command[:-2] + ["translator_dump", language])
-        if not metrics.exists():
+        install(DUMP_NAME, DUMP_SCRIPT.replace(METRICS_NAME, pending.name))
+        low_memory = False
+        for action in ("translate", "translator_dump"):
+            cmd = command[:-2] + [action, language]
+            try:
+                run_engine(root, cmd)
+            except EngineMemoryError:
+                if low_memory:
+                    raise
+                log("Ren'Py не хватило памяти. Повторяю сбор в экономном режиме...")
+                install("00_translator_memory", LOW_MEMORY_SCRIPT)
+                low_memory = True
+                run_engine(root, cmd)
+        if not pending.exists():
             raise Fatal("Движок не выполнил сбор реплик (см. traceback.txt в папке игры).")
+        pending.replace(metrics)
         check_fonts(metrics.parent, language, log)
     finally:
-        for suffix in (".rpy", ".rpyc", ".rpyo"):
-            script.with_suffix(suffix).unlink(missing_ok=True)
+        for script in scripts:
+            for suffix in (".rpy", ".rpyc", ".rpyo"):
+                script.with_suffix(suffix).unlink(missing_ok=True)
+        pending.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------- переводчики
@@ -944,8 +1021,8 @@ SERVICES = {
                     key=True, model=True, url="https://api.mistral.ai/v1",
                     note="Ключ: console.mistral.ai"),
     "ollama": dict(title="Ollama (на этом компьютере)", lines=20, chars=2500, rpm=0, workers=2,
-                   key=False, model=True, url=OLLAMA_URL + "/v1",
-                   note="Работает без интернета. Сначала запусти Ollama и скачай модель."),
+                   key=False, model=True, url=OLLAMA_URL,
+                   note="Запусти Ollama и выбери локальную модель. Запрашиваем перевод без рассуждений."),
 }
 USER_AGENT = "RenPyTranslator/1.0"   # на стандартный urllib часть сервисов отвечает 403
 
@@ -1061,6 +1138,9 @@ class Remote:
                 elif e.code == 400 and "response modalities" in body:
                     raise Fatal("%s: модель '%s' не умеет отвечать текстом, выбери "
                                 "другую." % (self.title, self.model))
+                elif e.code == 400 and self.service == "ollama" and "think" in body.lower():
+                    raise Fatal("Ollama не приняла think=false. Обнови Ollama или выбери "
+                                "модель с поддержкой отключения рассуждений.")
                 elif e.code == 413:
                     raise TooBig()
                 else:
@@ -1086,10 +1166,14 @@ class Remote:
             key["next"] = key["limited_until"] = now + delay
 
 
-def prompt_for(texts, lang_name, who=None):
+def numbered_lines(texts, who=None, prefix="ID"):
     who = who or [""] * len(texts)
-    lines = "\n".join("ID%d%s: %s" % (i, " (%s)" % w if w else "", t)
-                      for i, (t, w) in enumerate(zip(texts, who)))
+    return "\n".join("%s%d%s: %s" % (prefix, i, " (%s)" % w if w else "", t)
+                     for i, (t, w) in enumerate(zip(texts, who)))
+
+
+def prompt_for(texts, lang_name, who=None):
+    lines = numbered_lines(texts, who)
     return (
         "Ты профессиональный литературный переводчик визуальных новелл. "
         "Язык перевода: %s.\n"
@@ -1107,40 +1191,46 @@ def prompt_for(texts, lang_name, who=None):
         % (lang_name, lines))
 
 
-def parse_reply(reply, n):
-    reply = re.sub(r"<think>.*?(</think>|$)", "", reply or "", flags=re.S | re.I)
+def without_thinking(reply):
+    return re.sub(r"<think>.*?(</think>|$)", "", reply or "", flags=re.S | re.I)
+
+
+def parse_reply(reply, n, numeric=False):
     found = {}
-    for line in reply.splitlines():
+    prefix = r"(?:ID\s*)?" if numeric else r"ID\s*"
+    pattern = re.compile(r"^\s*" + prefix + r"(\d+)\s*(?:\(.*?\))?\s*:\s*(.*?)\s*$")
+    for line in without_thinking(reply).splitlines():
         # в имени говорящего могут быть свои скобки: "ID0 (Мама (злая)): ..."
-        m = re.match(r"^\s*ID\s*(\d+)\s*(?:\(.*?\))?\s*:\s*(.*?)\s*$", line)
+        m = pattern.match(line)
         if m:
-            found[int(m.group(1))] = m.group(2)
-    # ответ без "ID0:" не берём даже для одной строки: это бывает отказ модели
+            index = int(m.group(1))
+            if index >= n:
+                # Модель могла начать с единицы и сдвинуть всю пачку.
+                return [None] * n
+            # Два ответа с одним номером неоднозначны. Повторим только эту строку.
+            found[index] = None if index in found else m.group(2)
+    if numeric and 0 not in found:
+        # Неполная пачка с нумерацией от единицы тоже может выглядеть корректной.
+        return [None] * n
+    # Ответ без номера не берём даже для одной строки: это бывает отказ модели.
     return [found.get(i) for i in range(n)]
 
 
 class Chat(Remote):
-    """Сервисы с интерфейсом в стиле OpenAI: Groq, OpenRouter, Mistral, Ollama."""
+    """Сервисы с интерфейсом в стиле OpenAI: Groq, OpenRouter, Mistral."""
     context = True
+    prompt = staticmethod(prompt_for)
 
     def ask(self, prompt, max_tokens, temperature=0.2):
         """Ответ модели текстом; None, если он обрезан по длине."""
         payload = {"model": self.model, "temperature": temperature,
                    "max_tokens": max_tokens,
                    "messages": [{"role": "user", "content": prompt}]}
-        if self.service == "ollama":
-            payload.update(stream=False, reasoning_effort="none")
 
         def call(key):
             url = SERVICES[self.service]["url"] + "/chat/completions"
             headers = {"Authorization": "Bearer " + key} if key else {}
-            try:
-                return http_json(url, payload, headers, self.timeout)
-            except urllib.error.HTTPError as e:
-                if e.code != 400 or "reasoning_effort" not in payload:
-                    raise
-                del payload["reasoning_effort"]
-                return http_json(url, payload, headers, self.timeout)
+            return http_json(url, payload, headers, self.timeout)
 
         data = self.request(call)
         if not data.get("choices"):
@@ -1152,13 +1242,51 @@ class Chat(Remote):
 
     def __call__(self, texts, attempt, who=None):
         # потолок по размеру пачки: зациклившийся ответ обрывается быстро
-        reply = self.ask(prompt_for(texts, self.lang, who),
+        reply = self.ask(self.prompt(texts, self.lang, who),
                          min(4096, 200 + sum(map(len, texts))), 0.2 + 0.2 * attempt)
         if reply is None:
             if len(texts) > 1:
                 raise TooBig()
             return [None]                     # обрезанный ответ не берём
-        return parse_reply(reply, len(texts))
+        return parse_reply(reply, len(texts), numeric=self.service == "ollama")
+
+
+class Ollama(Chat):
+    service = "ollama"
+    warned_thinking = False
+
+    @staticmethod
+    def prompt(texts, lang_name, who):
+        if who:
+            who = [" ".join(PROTECT_RE.sub("", name).split()) for name in who]
+        return (
+            "Ты литературный переводчик визуальных новелл. Язык перевода: %s. "
+            "Переводи живо, естественно, без калек. Сохрани смысл, интонацию, идиомы "
+            "и обращение на ты или вы. В скобках после номера указан говорящий. "
+            "Согласуй «я» с полом говорящего, «ты» — с полом собеседника по соседним "
+            "репликам. Каждую метку вида ⟦0⟧ перенеси ровно один раз в той же строке. "
+            "Ответь только строками вида «0: перевод», без указания говорящих и пояснений.\n\n%s"
+            % (lang_name, numbered_lines(texts, who, prefix="")))
+
+    def ask(self, prompt, max_tokens, temperature=0.2):
+        payload = {"model": self.model, "think": False, "stream": False,
+                   "messages": [{"role": "user", "content": prompt}],
+                   "options": {"temperature": temperature, "num_predict": max_tokens}}
+        data = self.request(lambda _: http_json(
+            OLLAMA_URL + "/api/chat", payload, timeout=self.timeout))
+        message = data.get("message") or {}
+        content = message.get("content") or ""
+        if message.get("thinking") or "<think>" in content.lower():
+            with self.lock:
+                if not self.warned_thinking:
+                    self.warned_thinking = True
+                    self.log("  ! Модель возвращает рассуждения при think=false. "
+                             "Они исключены из перевода, но занимают время.")
+        if data.get("done_reason") == "length" or data.get("done") is False:
+            return None
+        if not message:
+            raise RuntimeError("Ollama не вернула ответ: %s" % str(data.get("error", ""))[:200])
+        return content
 
 
 class Gemini(Remote):
@@ -1229,7 +1357,7 @@ def make_translator(service, keys, lang_name, code, model="", **options):
         raise Fatal("Вставь API-ключ. " + info["note"])
     if info["model"] and not model:
         raise Fatal("Выбери модель (кнопка «Обновить список»).")
-    special = {"google": Google, "mymemory": MyMemory, "gemini": Gemini}
+    special = {"google": Google, "mymemory": MyMemory, "gemini": Gemini, "ollama": Ollama}
     cls = special.get(service) or type("Chat_" + service, (Chat,), {"service": service})
     return cls(keys if info["key"] else [], lang_name, code,
                model if info["model"] else "", **options)
@@ -1385,6 +1513,7 @@ def translate_project(root, language, translators, glossary, cache, cache_file,
                                   "mistral|", "openrouter|", "mymemory|"))
                  and k.count("|") >= 4}
     ready, masks, count = {}, {}, {}
+    failed = set()
     queue = deque()
     units = []                                   # по файлам: [(задание, единица)]
     for _, lines, jobs in files:
@@ -1409,10 +1538,27 @@ def translate_project(root, language, translators, glossary, cache, cache_file,
             if needs_translation(masked):
                 masks[unit] = (masked, tokens, (head, core, tail))
                 queue.append((unit, 0))
+            elif glossary and tokens:
+                # Весь текст уже переведён по словарю. Разметку берём только из игры.
+                protected = PROTECT_RE.findall(core)
+                if len(tokens) == len(protected):
+                    continue    # только метки игры, словарь ничего не заменил
+                result = unmask(masked, tokens, core)
+                if (result is None or PROTECT_RE.findall(result) != protected
+                        or re.search(r"[\[{⟦⟧\r]", PROTECT_RE.sub("", result))):
+                    failed.add(unit)
+                elif result != core:
+                    ready[unit] = cache[key(unit)] = head + result + tail
+    # Строки из знаков препинания и служебных меток не входят в прогноз времени.
+    skipped = sum(n for u, n in count.items()
+                  if u not in ready and u not in masks and u not in failed)
+    if skipped:
+        log("Без текста для перевода: %d" % skipped)
+        total -= skipped
     log("Уникальных строк к переводу: %d" % len(queue))
 
     lock = threading.Lock()
-    failed, dead = set(), {}
+    dead = {}
     inflight = [0]
     stop = threading.Event()
 
@@ -1633,18 +1779,25 @@ def run_job(s, key_store, models, cache, log, progress, cancelled, on_people=lam
 
     warning = ""
     tl = root / "game" / "tl" / language
+    reuse = s.get("reuse_templates", False)
+    if reuse and not has_game_templates(tl, language):
+        raise Fatal("Для этого языка ещё нет шаблонов. Выключи «Продолжить без "
+                    "запуска Ren'Py» в настройках и запусти перевод снова.")
     # до запуска движка: он и install_font уже меняют файлы в tl
     backup = make_backup(root, tl, language, log, s["redo"])
     if backup:
         log("Копия tl до перевода: %s" % backup.name)
-    try:
-        generate_templates(root, language, s["sdk"].strip(), log)
-    except Fatal as e:
-        # продолжать есть смысл, только если реплики уже были собраны раньше
-        if not any(p.name not in (SETUP_NAME, "common.rpy") for p in tl.rglob("*.rpy")):
-            raise
-        log("! %s\nБеру уже имеющиеся шаблоны." % e)
-        warning = "⚠ Новые реплики игры собрать не удалось (подробности в журнале). "
+    if reuse:
+        log("Использую готовые шаблоны без запуска Ren'Py. Новые реплики не ищу.")
+    else:
+        try:
+            generate_templates(root, language, s["sdk"].strip(), log)
+        except Fatal as e:
+            # продолжать есть смысл, только если реплики уже были собраны раньше
+            if not has_game_templates(tl, language):
+                raise
+            log("! %s\nБеру уже имеющиеся шаблоны." % e)
+            warning = "⚠ Новые реплики игры собрать не удалось (подробности в журнале). "
     if not any(p.name != SETUP_NAME for p in tl.rglob("*.rpy")):
         raise Fatal("Движок не создал ни одного шаблона перевода.")
     install_font(root / "game", language, font, s["autolang"])
@@ -1658,7 +1811,8 @@ def run_job(s, key_store, models, cache, log, progress, cancelled, on_people=lam
     if hero:                 # пол героя задан переключателем
         for name in [NARRATOR] + [v for v in names.values() if v == "player" or "[" in v]:
             known.setdefault(name, (s["hero"], ""))
-    if getattr(pool[0], "context", False):
+    if (getattr(pool[0], "context", False)
+            and (pool[0].service != "ollama" or s.get("ollama_guess", False))):
         try:
             log("Определяю пол персонажей...")
             guessed = guess_genders(pool[0], names, template_speakers(tl, language), known)
@@ -1679,6 +1833,9 @@ def run_job(s, key_store, models, cache, log, progress, cancelled, on_people=lam
         if translated and "[" not in name and name != NARRATOR:
             glossary.setdefault(name, translated)
 
+    # Не держим кэш всех игр в памяти одновременно с движком Ren'Py.
+    if cache is None:
+        cache = load_json("cache_v2.json")
     done, failed = translate_project(
         root, language, pool, glossary, cache, data_dir() / "cache_v2.json",
         shrink=s["shrink"], log=log, cancelled=cancelled, names=names,

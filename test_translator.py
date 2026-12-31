@@ -98,9 +98,23 @@ class Tests(unittest.TestCase):
     def test_missing_piece_does_not_stop_the_translator(self):
         parts, todo = rt.split_pieces("⟦0⟧Blood⟦1⟧. On his shirt")
         self.assertIsNone(rt.join_pieces(parts, todo, ["Кровь", None]))
+        self.assertIsNone(rt.join_pieces(parts, todo, [" ⟦0⟧ ⟦1⟧ ", "На рубашке"]))
         self.assertIsNone(rt.unmask(None, {}, "Blood"))
         self.assertEqual(rt.join_pieces(parts, todo, ["Кровь", ". На рубашке"]),
                          "⟦0⟧Кровь⟦1⟧. На рубашке")
+
+    def test_progress_excludes_markup_only_and_punctuation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            script = root / "game/tl/russian/dialogue.rpy"
+            script.parent.mkdir(parents=True)
+            script.write_text(TEMPLATE + '\n    old "..."\n    new "..."\n'
+                              '    old "[score]"\n    new "[score]"\n', encoding="utf-8")
+            progress = mock.Mock()
+            done = rt.translate_project(root, "russian", Fake(), {}, {}, root / "cache.json",
+                                        progress=progress, log=lambda _: None)
+            self.assertEqual(done, (4, 0))
+            progress.assert_called_with(4, 4)
 
     def test_setup_keeps_fonts_that_have_the_letters(self):
         game = Path(tempfile.mkdtemp()) / "game"
@@ -133,6 +147,34 @@ class Tests(unittest.TestCase):
     def test_glossary(self):
         masked, tokens = rt.mask("Eileen [Eileen]", {"Eileen": "Эйлин"})
         self.assertEqual(rt.unmask(masked, tokens, "Eileen [Eileen]"), "Эйлин [Eileen]")
+        self.assertEqual(rt.mask("Eileen [Eileen]", {"Alice": "Алиса", "Eileen": "Эйлин"}),
+                         (masked, tokens))
+
+    def test_glossary_only_lines_are_filled_locally(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            script = root / "game/tl/russian/names.rpy"
+            script.parent.mkdir(parents=True)
+            script.write_text('translate russian strings:\n'
+                              '    old "Eileen"\n    new ""\n'
+                              '    old " {i}Eileen, [name]!{/i}{w} "\n    new ""\n'
+                              '    old "[Eileen]"\n    new "[Eileen]"\n'
+                              '    old "Alice"\n    new "Alice"\n'
+                              '    old "Bob"\n    new "Bob"\n'
+                              '    old "Ann"\n    new "Ann"\n', encoding="utf-8")
+            model = mock.Mock(return_value="лишний запрос")
+            glossary = {"Eileen": "Эйлин", "Alice": "{b}Алиса{/b}", "Bob": "[bob]", "Ann": "[Энн"}
+            result = rt.translate_project(root, "russian", Fake(model), glossary, {},
+                                          root / "cache.json", log=lambda m: None)
+            self.assertEqual(result, (2, 3))
+            model.assert_not_called()
+            out = script.read_text(encoding="utf-8")
+            self.assertIn('new "Эйлин"', out)
+            self.assertIn('new " {i}Эйлин, [name]!{/i}{w} "', out)
+            self.assertIn('new "[Eileen]"', out)
+            self.assertIn('new "Alice"', out)
+            self.assertIn('new "Bob"', out)
+            self.assertIn('new "Ann"', out)
 
     def test_escaping_round_trip(self):
         raw = r'a \"b\" \n c \\ d \  e'
@@ -153,6 +195,82 @@ class Tests(unittest.TestCase):
             self.assertEqual(rt.font_missing_chars(arial, rt.LANGUAGES["Русский"][2]), "")
             self.assertNotEqual(rt.font_missing_chars(arial, "あ中"), "")
 
+    def test_engine_memory_error_only_while_loading(self):
+        for output, error in (
+            (b"MemoryError\r\n\r\nWhile loading the script.", rt.EngineMemoryError),
+            (b'File "renpy/script.py", line 453, in load_script\nMemoryError', rt.EngineMemoryError),
+            (b"MemoryError\nWhile executing init code:", rt.Fatal),
+            (b"SyntaxError\nWhile loading the script.", rt.Fatal),
+        ):
+            result = rt.subprocess.CompletedProcess([], 1, b"Full traceback:\n", output)
+            with self.subTest(output=output), mock.patch.object(rt.subprocess, "run", return_value=result):
+                with self.assertRaises(rt.Fatal) as caught:
+                    rt.run_engine(Path("."), ["python"])
+                self.assertIs(type(caught.exception), error)
+
+    def _template_calls(self, *replies, error=None):
+        """Имитируем движок. Возвращаем команды и наличие экономного режима."""
+        import re
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            game = root / "game"
+            metrics = game / "tl" / "russian" / rt.METRICS_NAME
+            metrics.parent.mkdir(parents=True)
+            metrics.write_bytes(b'{"size":12}')
+            original = game / (rt.DUMP_NAME + ".rpy")
+            original.write_bytes(b"# original")
+            calls = []
+
+            def engine(root, cmd):
+                scripts = [p for p in game.glob("*.rpy") if p != original]
+                for script in scripts:
+                    script.with_suffix(".rpyc").touch()
+                    script.with_suffix(".rpyo").touch()
+                sources = [p.read_text(encoding="utf-8") for p in scripts]
+                reply = replies[len(calls)]
+                calls.append((cmd[-2], rt.LOW_MEMORY_SCRIPT in sources))
+                self.assertEqual(metrics.read_bytes(), b'{"size":12}')
+                if cmd[-2] == "translator_dump" and reply and not isinstance(reply, rt.EngineMemoryError):
+                    # Ищем имя файла прямо в переданном движку скрипте.
+                    name = re.search(r'translator_metrics_\w+\.tmp', "".join(sources)).group()
+                    # При сбое в самой команде мог остаться недописанный файл.
+                    (metrics.parent / name).write_bytes(b"{" if isinstance(reply, Exception) else reply)
+                if isinstance(reply, Exception):
+                    raise reply
+
+            cmd = ["python", "Game.py", str(root), "translate", "russian"]
+            with mock.patch.object(rt, "engine_command", return_value=cmd), \
+                    mock.patch.object(rt, "run_engine", engine):
+                if error:
+                    with self.assertRaises(error):
+                        rt.generate_templates(root, "russian", "", lambda m: None)
+                else:
+                    rt.generate_templates(root, "russian", "", lambda m: None)
+            self.assertEqual(metrics.read_bytes(), b'{"size":12}' if error else replies[-1])
+            self.assertEqual(original.read_bytes(), b"# original")
+            self.assertEqual({p for p in game.rglob("*") if p.is_file()}, {original, metrics})
+            return calls
+
+    def test_templates_retry_only_failed_step(self):
+        new = b'{"size":24}'
+        translate, dump = ("translate", False), ("translator_dump", False)
+        self.assertEqual(self._template_calls(None, new), [translate, dump])
+        self.assertEqual(self._template_calls(rt.EngineMemoryError(), None, new),
+                         [translate, ("translate", True), ("translator_dump", True)])
+        self.assertEqual(self._template_calls(None, rt.EngineMemoryError(), new),
+                         [translate, dump, ("translator_dump", True)])
+
+    def test_templates_keep_metrics_on_failure_and_limit_retries(self):
+        oom = rt.EngineMemoryError
+        translate, dump = ("translate", False), ("translator_dump", False)
+        self.assertEqual(self._template_calls(oom(), oom(), error=oom),
+                         [translate, ("translate", True)])
+        self.assertEqual(self._template_calls(oom(), None, oom(), error=oom),
+                         [translate, ("translate", True), ("translator_dump", True)])
+        self.assertEqual(self._template_calls(None, rt.Fatal(), error=rt.Fatal), [translate, dump])
+        # Успешный код возврата без свежих замеров не считается успехом.
+        self.assertEqual(self._template_calls(None, None, error=rt.Fatal), [translate, dump])
+
     def test_engine_command(self):
         root = Path(tempfile.mkdtemp())
         (root / "lib" / "py3-windows-x86_64").mkdir(parents=True)
@@ -169,6 +287,94 @@ class Tests(unittest.TestCase):
             if info["key"]:
                 with self.assertRaises(rt.Fatal):
                     rt.make_translator(name, [], "Русский", "ru", "m")
+
+    def test_ollama_uses_native_chat_without_thinking(self):
+        logs = []
+        tr = rt.make_translator("ollama", [], "Русский", "ru", "qwen", log=logs.append)
+        data = {"message": {"content": "0: Привет, ⟦0⟧!\n1: До встречи.",
+                            "thinking": "0: Служебный текст"}}
+        with mock.patch.object(rt, "http_json", return_value=data) as http:
+            result = tr(["Hello, ⟦0⟧!", "See you."], 0, ["{b}Эйлин{/b}, женщина", ""])
+            self.assertEqual(result, ["Привет, ⟦0⟧!", "До встречи."])
+            url, body = http.call_args.args
+            self.assertEqual(url, rt.OLLAMA_URL + "/api/chat")
+            self.assertIs(body["think"], False)
+            self.assertIs(body["stream"], False)
+            self.assertEqual(body["model"], "qwen")
+            self.assertEqual(body["options"]["temperature"], 0.2)
+            self.assertIn("0 (Эйлин, женщина): Hello, ⟦0⟧!", body["messages"][0]["content"])
+            self.assertIn("1: See you.", body["messages"][0]["content"])
+            self.assertNotIn("reasoning_effort", body)
+            tr.ask("Вопрос", 100)
+            self.assertEqual(http.call_args.args[1]["options"]["num_predict"], 100)
+            self.assertIs(http.call_args.args[1]["think"], False)
+        self.assertEqual(len(logs), 1)
+        self.assertNotIn("Служебный текст", logs[0])
+
+    def test_ollama_does_not_retry_with_defaults(self):
+        error = urllib.error.HTTPError("u", 400, "bad", {}, io.BytesIO(b"unsupported think value"))
+        with mock.patch.object(rt, "http_json", side_effect=error) as http:
+            tr = rt.make_translator("ollama", [], "Русский", "ru", "model")
+            with self.assertRaisesRegex(rt.Fatal, "think=false"):
+                tr(["Test"], 0)
+            self.assertEqual(http.call_count, 1)
+
+    def test_ollama_rejects_truncation_reasoning_and_shifted_numbers(self):
+        tr = rt.make_translator("ollama", [], "Русский", "ru", "m", log=lambda _: None)
+        data = {"done_reason": "length", "message": {"content": "0: Обрезано"}}
+        with mock.patch.object(rt, "http_json", return_value=data):
+            with self.assertRaises(rt.TooBig):
+                tr(["First", "Second"], 0)
+            self.assertEqual(tr(["First"], 0), [None])
+            data["done_reason"] = "stop"
+            data["message"]["content"] = "<think>\n0: Мусор\n</think>\n0: Хорошо."
+            self.assertEqual(tr(["First"], 0), ["Хорошо."])
+            data["message"]["content"] = "1: Первый\n2: Второй"
+            self.assertEqual(tr(["First", "Second"], 0), [None, None])
+            self.assertEqual(tr(["First", "Second", "Third"], 0), [None] * 3)
+            data["message"]["content"] = "Без номера"
+            self.assertEqual(tr(["First"], 0), [None])
+        self.assertEqual(rt.parse_reply("0: Лишний", 1), [None])
+
+    def test_resume_uses_only_existing_templates_and_prepared_ollama_lines(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            script = root / "game/tl/russian/dialogue.rpy"
+            script.parent.mkdir(parents=True)
+            (script.parent / "common.rpy").write_text(TEMPLATE, encoding="utf-8")
+            script.write_text('init python:\n    pass\n', encoding="utf-8")
+            s = dict(language="Русский", folder=folder, font="", service="ollama", boost=False,
+                     timeout=60, glossary="", sdk="", autolang=True, hero="м", shrink=False,
+                     people="e = ж, Эйлин", reuse_templates=True, redo=False)
+
+            def run():
+                return rt.run_job(s, {}, {"ollama": "qwen"}, None, lambda m: None,
+                                  lambda a, b: None, lambda: False)
+
+            data = {"message": {"content": "0: Привет, ⟦0⟧!"}}
+            with mock.patch.object(rt, "generate_templates") as engine, \
+                    mock.patch.object(rt, "data_dir", return_value=root), \
+                    mock.patch.object(rt, "guess_genders", return_value={}) as guess, \
+                    mock.patch.object(rt, "http_json", return_value=data) as http:
+                with self.assertRaisesRegex(rt.Fatal, "нет шаблонов"):
+                    run()
+                (script.parent / "common.rpy").unlink()
+                src = 'e " {i}Hello, [player]!{/i}{w} "'
+                script.write_text('translate russian a_1:\n    # %s\n    %s\n' % (src, src),
+                                  encoding="utf-8")
+                run()
+                guess.assert_not_called()
+                self.assertEqual(http.call_count, 1)
+                prompt = http.call_args.args[1]["messages"][0]["content"]
+                self.assertIn("0 (Эйлин, женщина): Hello, ⟦0⟧!", prompt)
+                for code in ("[player]", "{i}", "{w}", "translate russian"):
+                    self.assertNotIn(code, prompt)
+                self.assertIn('e " {i}Привет, [player]!{/i}{w} "', script.read_text(encoding="utf-8"))
+                s["ollama_guess"] = True
+                run()
+                guess.assert_called_once()
+                engine.assert_not_called()
+                self.assertEqual(http.call_count, 1)
 
     def test_limits_and_bad_keys(self):
         def http_error(code, headers=None):
@@ -294,6 +500,10 @@ class Tests(unittest.TestCase):
         self.assertEqual(rt.parse_reply("ID0 (Мама (злая), женщина): Привет", 1), ["Привет"])
         self.assertEqual(rt.parse_reply("ID0: (шёпотом): Привет", 1), ["(шёпотом): Привет"])
 
+    def test_duplicate_reply_ids_require_retry_only_for_ambiguous_lines(self):
+        reply = "ID1: Да\nID0: Раз\nID0 (Мама): Два\nID0: Три\nID2: Нет"
+        self.assertEqual(rt.parse_reply(reply, 3), [None, "Да", "Нет"])
+
     def test_edge_spaces_are_kept(self):
         self.assertEqual(rt.peel(" what? {w}"), (" ", "what?", " {w}"))
         self.assertEqual(rt.peel("  "), ("  ", "", ""))
@@ -357,6 +567,9 @@ class Tests(unittest.TestCase):
 
     def test_wrapping_tags_are_not_sent_to_the_model(self):
         self.assertEqual(rt.peel("{i}(Hm?){/i}{w}"), ("{i}", "(Hm?)", "{/i}{w}"))
+        self.assertEqual(rt.peel(" {w} {i} {b} Hi! {/b} {/i}{w} "),
+                         (" {w} {i} {b} ", "Hi!", " {/b} {/i}{w} "))
+        self.assertEqual(rt.peel(" Hi {{w} "), (" ", "Hi {{w}", " "))
         self.assertEqual(rt.peel("{i}a{/i} b {i}c{/i}"), ("", "{i}a{/i} b {i}c{/i}", ""))
         self.assertEqual(rt.peel("plain [x]"), ("", "plain [x]", ""))
 

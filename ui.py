@@ -205,7 +205,6 @@ class Window(QMainWindow):
         super().__init__()
         self.data = rt.data_dir()
         cfg = rt.load_json("config_v2.json")
-        self.cache = rt.load_json("cache_v2.json")
         self.key_store = rt.load_json("keys.json")
         old_keys = self.data / "api_keys.txt"
         if "gemini" not in self.key_store and old_keys.exists():
@@ -368,12 +367,14 @@ class Window(QMainWindow):
         holder.setLayout(hero)
         card.row("Пол главного героя", holder,
                  hint="Чтобы не было «я решила» у парня")
+        self.ollama_guess = Switch(cfg.get("ollama_guess", False))
+        card.row("Определять пол персонажей через Ollama", self.ollama_guess,
+                 hint="Дополнительный запрос перед переводом. Заполненные данные сохраняются")
         box.addWidget(card)
 
         card = Card()
         card.box.addWidget(label("Персонажи этой игры", "heading"))
-        card.box.addWidget(label("Имя = м или ж, имя по-русски (необязательно). "
-                                 "Программа дописывает найденных сама.", "muted"))
+        card.box.addWidget(label("Имя = м или ж, имя по-русски (необязательно)", "muted"))
         self.people = text_box(self.characters.get(self.people_folder, ""), 150,
                                "Eileen = ж, Эйлин")
         card.box.addWidget(self.people)
@@ -396,6 +397,11 @@ class Window(QMainWindow):
         self.shrink = Switch(cfg.get("shrink", True))
         card.row("Уменьшать шрифт у длинных реплик", self.shrink,
                  hint="Только у тех, что не влезают в окно диалога")
+        self.reuse_templates = Switch(False)
+        card.row("Продолжить без запуска Ren'Py", self.reuse_templates,
+                 hint="Только по готовым шаблонам. После обновления игры выключи этот режим")
+        self.folder.textChanged.connect(lambda: self.reuse_templates.setChecked(False))
+        self.language.currentIndexChanged.connect(lambda: self.reuse_templates.setChecked(False))
         self.redo = Switch(False)
         card.row("Перевести всё заново", self.redo,
                  hint="Заменит прежний перевод. Действует до закрытия программы")
@@ -563,6 +569,8 @@ class Window(QMainWindow):
         return {
             "folder": self.folder.text().strip(), "language": self.language.currentText(),
             "service": self.service, "boost": self.boost.isChecked(),
+            "ollama_guess": self.ollama_guess.isChecked(),
+            "reuse_templates": self.reuse_templates.isChecked(),
             "autolang": self.autolang.isChecked(), "shrink": self.shrink.isChecked(),
             "redo": self.redo.isChecked(), "font": self.font_path.text().strip(),
             "sdk": self.sdk.text().strip(), "backdrop": self.backdrop.currentText(),
@@ -575,6 +583,7 @@ class Window(QMainWindow):
     def save(self):
         s = self.settings()
         del s["redo"]
+        del s["reuse_templates"]
         s["service"] = rt.SERVICES[self.service]["title"]
         s["models"], s["characters"] = self.models, self.characters
         rt.atomic_write(self.data / "config_v2.json",
@@ -606,7 +615,7 @@ class Window(QMainWindow):
     def work(self, s, keys, models):
         signals = self.signals
         try:
-            message = rt.run_job(s, keys, models, self.cache, signals.log.emit,
+            message = rt.run_job(s, keys, models, None, signals.log.emit,
                                  signals.progress.emit, self.stop.is_set, signals.people.emit)
         except rt.Cancelled:
             message = "Отменено. Переведённое сохранено."
